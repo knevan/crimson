@@ -1,0 +1,178 @@
+namespace crimson.rules
+
+/// Notification item persisted in a per-destination bounded outbox (ALR-03).
+pub struct OutboxEntry {
+    pub incident_id: str
+    pub destination_id: str
+    pub channel: ChannelKind
+    pub title: str
+    pub summary: str
+    pub created_ms: u64
+    pub next_attempt_ms: u64
+    pub attempts: u32
+}
+
+/// Bounded per-destination outbox with stable `incident_id` deduplication and dead-letter pruning.
+pub struct OutboxQueue {
+    pub max_items: u64
+    pub max_age_ms: u64
+    pub entries: Vec<OutboxEntry>
+    pub dead_lettered: u64
+    pub deduplicated: u64
+}
+
+pub fn OutboxQueue.new(max_items: u64, max_age_ms: u64) -> OutboxQueue fails { crimson.core.Error } {
+    if max_items == 0 || max_age_ms == 0 {
+        fail crimson.core.Error.invalid_config("OutboxQueue max_items and max_age_ms must be > 0")
+    }
+    OutboxQueue {
+        max_items: max_items
+        max_age_ms: max_age_ms
+        entries: []
+        dead_lettered: 0
+        deduplicated: 0
+    }
+}
+
+/// Neutralizes Discord/Slack/Teams mass-mention injections (`@everyone`, `@here`).
+pub fn sanitize_mention_injection(text: str) -> str {
+    text
+        .replace("@everyone", "@\u{200b}everyone")
+        .replace("@here", "@\u{200b}here")
+        .replace("<!channel>", "<!\u{200b}channel>")
+        .replace("<!here>", "<!\u{200b}here>")
+}
+
+/// Strips CR/LF characters to prevent SMTP / HTTP header injection attacks.
+pub fn sanitize_header_value(value: str) -> str {
+    value.replace("\r", " ").replace("\n", " ").trim().clone()
+}
+
+/// Enqueues a notification safely (deduplicating by `(incident_id, destination_id)`).
+pub fn OutboxQueue.enqueue(mut q: OutboxQueue, move entry: OutboxEntry) -> bool {
+    for i in 0..q.entries.len() {
+        if q.entries[i].incident_id == entry.incident_id
+            && q.entries[i].destination_id == entry.destination_id
+        {
+            q.deduplicated += 1
+            return false
+        }
+    }
+    if q.entries.len() >= q.max_items {
+        return false
+    }
+    let clean_title = sanitize_header_value(sanitize_mention_injection(entry.title))
+    let clean_summary = sanitize_mention_injection(entry.summary)
+    q.entries.push(OutboxEntry {
+        incident_id: entry.incident_id
+        destination_id: entry.destination_id
+        channel: entry.channel
+        title: clean_title
+        summary: clean_summary
+        created_ms: entry.created_ms
+        next_attempt_ms: entry.next_attempt_ms
+        attempts: entry.attempts
+    })
+    true
+}
+
+/// Prunes entries exceeding `max_age_ms` as dead-lettered items.
+pub fn OutboxQueue.prune_expired(mut q: OutboxQueue, now_ms: u64) -> u64 {
+    let kept: Vec<OutboxEntry> = []
+    let pruned: u64 = 0
+    for i in 0..q.entries.len() {
+        let e = q.entries[i].clone()
+        if now_ms >= e.created_ms && now_ms - e.created_ms >= q.max_age_ms {
+            pruned += 1
+            q.dead_lettered += 1
+        } else {
+            kept.push(e)
+        }
+    }
+    q.entries = kept
+    pruned
+}
+
+/// Renders a sanitized, secret-free JSON/text payload tailored to each channel adapter.
+pub fn format_channel_payload(entry: OutboxEntry) -> str {
+    let safe_title = sanitize_header_value(sanitize_mention_injection(entry.title))
+    let safe_summary = sanitize_mention_injection(entry.summary)
+    let out = std.bytes.Bytes.with_capacity(256)
+
+    match entry.channel {
+        .WebhookJson => {
+            out.push_str("{\"incident_id\":")
+            std.json.push_str_with(mut out, entry.incident_id, std.json.PutStrOptions {})
+            out.push_str(",\"title\":")
+            std.json.push_str_with(mut out, safe_title, std.json.PutStrOptions {})
+            out.push_str(",\"summary\":")
+            std.json.push_str_with(mut out, safe_summary, std.json.PutStrOptions {})
+            out.push_str("}")
+        }
+        .Slack | .Teams => {
+            out.push_str("{\"text\":")
+            std.json.push_str_with(mut out, "[${safe_title}] ${safe_summary}", std.json.PutStrOptions {})
+            out.push_str("}")
+        }
+        .Discord => {
+            out.push_str("{\"allowed_mentions\":{\"parse\":[]},\"content\":")
+            std.json.push_str_with(mut out, "**${safe_title}**: ${safe_summary}", std.json.PutStrOptions {})
+            out.push_str("}")
+        }
+        .Telegram => {
+            out.push_str("{\"text\":")
+            std.json.push_str_with(mut out, "${safe_title}: ${safe_summary}", std.json.PutStrOptions {})
+            out.push_str("}")
+        }
+        .PagerDuty => {
+            out.push_str("{\"dedup_key\":")
+            std.json.push_str_with(mut out, entry.incident_id, std.json.PutStrOptions {})
+            out.push_str(",\"event_action\":\"trigger\",\"payload\":{\"summary\":")
+            std.json.push_str_with(mut out, "${safe_title}: ${safe_summary}", std.json.PutStrOptions {})
+            out.push_str(",\"severity\":\"error\",\"source\":\"crimson\"}}")
+        }
+        .EmailSmtp => {
+            out.push_str("Subject: [Crimson] ${safe_title}\r\n\r\n${safe_summary}\r\nIncident: ${entry.incident_id}\r\n")
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"incident_id\":\"invalid_utf8\"}"
+    }
+}
+
+test "OutboxQueue deduplicates, prunes dead letters, and sanitizes outbound payloads" {
+    let q = OutboxQueue.new(4, 60_000)?
+    let e1 = OutboxEntry {
+        incident_id: "inc-1"
+        destination_id: "dest-discord"
+        channel: .Discord
+        title: "API Down\r\nBcc: evil@x.com"
+        summary: "@everyone @here latency spiked"
+        created_ms: 1000
+        next_attempt_ms: 1000
+        attempts: 0
+    }
+    assert q.enqueue(move e1)
+    // Duplicate (incident_id, destination_id) must be deduplicated (ALR-03).
+    assert !q.enqueue(OutboxEntry {
+        incident_id: "inc-1"
+        destination_id: "dest-discord"
+        channel: .Discord
+        title: "dup"
+        summary: "dup"
+        created_ms: 2000
+        next_attempt_ms: 2000
+        attempts: 0
+    })
+    assert q.deduplicated == 1
+
+    let payload = format_channel_payload(q.entries[0])
+    assert payload.contains("\"allowed_mentions\":{\"parse\":[]}")
+    assert !payload.contains("@everyone")
+    assert !payload.contains("@here")
+    assert !payload.contains("\r\nBcc:")
+
+    assert q.prune_expired(70_000) == 1
+    assert q.dead_lettered == 1
+    assert q.entries.is_empty()
+}

@@ -1,0 +1,152 @@
+namespace crimson.rules
+
+/// Evaluation verdict emitted by any alert or SLO rule evaluator.
+@derive(Copy, Eq)
+pub enum EvalVerdict {
+    Ok
+    Firing { severity_score: u32 }
+    NoData
+}
+
+/// Evaluates a sliding-window log count rule.
+pub fn evaluate_log_count(count: u64, threshold: u64) -> EvalVerdict {
+    if count >= threshold {
+        .Firing { severity_score: 50 }
+    } else {
+        .Ok
+    }
+}
+
+/// Evaluates a metric threshold rule with explicit `alert_without_data` handling.
+pub fn evaluate_metric_threshold(
+    value: Option<f64>,
+    threshold: f64,
+    alert_without_data: bool,
+) -> EvalVerdict {
+    match value {
+        .None => {
+            if alert_without_data {
+                .Firing { severity_score: 40 }
+            } else {
+                .NoData
+            }
+        }
+        .Some(v) => {
+            if v >= threshold {
+                .Firing { severity_score: 60 }
+            } else {
+                .Ok
+            }
+        }
+    }
+}
+
+/// Evaluates a seasonal baseline anomaly rule comparing current window value
+/// against same-hour / same-weekday historical baseline using a multiplier ratio.
+pub fn evaluate_seasonal_anomaly(
+    current: f64,
+    baseline_avg: f64,
+    baseline_samples: u64,
+    min_baseline_samples: u64,
+    spike_ratio: f64,
+) -> EvalVerdict {
+    if baseline_samples < min_baseline_samples || baseline_avg <= 0.0 {
+        return .NoData
+    }
+    if current >= baseline_avg * spike_ratio {
+        .Firing { severity_score: 70 }
+    } else {
+        .Ok
+    }
+}
+
+/// Evaluates a request SLI rule guarded by `min_requests`.
+pub fn evaluate_request_sli(
+    requests: u64,
+    min_requests: u64,
+    observed_value: f64,
+    threshold: f64,
+) -> EvalVerdict {
+    if requests < min_requests {
+        return .NoData
+    }
+    if observed_value >= threshold {
+        .Firing { severity_score: 75 }
+    } else {
+        .Ok
+    }
+}
+
+/// Evaluates an error regression rule against error-group lifecycle transitions.
+pub fn evaluate_error_regression(lifecycle: crimson.analytics.ErrorLifecycle) -> EvalVerdict {
+    match lifecycle {
+        .New => .Firing { severity_score: 65 }
+        .Regressed => .Firing { severity_score: 85 }
+        _ => .Ok
+    }
+}
+
+/// Multi-window SLO burn-rate configuration (e.g., fast 1h/5m @ 14.4x, slow 6h/30m @ 6.0x).
+@derive(Copy, Eq)
+pub struct SloBurnConfig {
+    pub error_budget_ratio: f64
+    pub fast_burn_multiplier: f64
+    pub slow_burn_multiplier: f64
+}
+
+/// Multi-window SLO burn-rate verdict.
+@derive(Copy, Eq)
+pub enum SloBurnVerdict {
+    Healthy
+    FastBurn { long_rate: f64, short_rate: f64 }
+    SlowBurn { long_rate: f64, short_rate: f64 }
+}
+
+/// Evaluates fast-burn and slow-burn multi-window error-budget alerts.
+/// Both the long and short windows must exceed the burn multiplier to suppress brief spikes.
+pub fn evaluate_slo_burn_rate(
+    config: SloBurnConfig,
+    long_1h_error_rate: f64,
+    short_5m_error_rate: f64,
+    long_6h_error_rate: f64,
+    short_30m_error_rate: f64,
+) -> SloBurnVerdict {
+    if config.error_budget_ratio <= 0.0 {
+        return .Healthy
+    }
+    let fast_1h = long_1h_error_rate / config.error_budget_ratio
+    let fast_5m = short_5m_error_rate / config.error_budget_ratio
+    if fast_1h >= config.fast_burn_multiplier && fast_5m >= config.fast_burn_multiplier {
+        return .FastBurn { long_rate: fast_1h, short_rate: fast_5m }
+    }
+    let slow_6h = long_6h_error_rate / config.error_budget_ratio
+    let slow_30m = short_30m_error_rate / config.error_budget_ratio
+    if slow_6h >= config.slow_burn_multiplier && slow_30m >= config.slow_burn_multiplier {
+        return .SlowBurn { long_rate: slow_6h, short_rate: slow_30m }
+    }
+    .Healthy
+}
+
+test "rule evaluators handle thresholds, anomalies, regressions, and multi-window SLO burn" {
+    assert evaluate_log_count(10, 5) == .Firing { severity_score: 50 }
+    assert evaluate_metric_threshold(.None, 1.0, false) == .NoData
+    assert evaluate_metric_threshold(.None, 1.0, true) == .Firing { severity_score: 40 }
+    assert evaluate_seasonal_anomaly(300.0, 100.0, 14, 7, 2.5) == .Firing { severity_score: 70 }
+    assert evaluate_seasonal_anomaly(300.0, 100.0, 2, 7, 2.5) == .NoData
+    assert evaluate_request_sli(5, 50, 0.9, 0.05) == .NoData
+    assert evaluate_error_regression(.Regressed) == .Firing { severity_score: 85 }
+    assert evaluate_error_regression(.Open) == .Ok
+
+    // 99.9% SLO -> error_budget_ratio = 0.001.
+    let slo = SloBurnConfig {
+        error_budget_ratio: 0.001
+        fast_burn_multiplier: 14.4
+        slow_burn_multiplier: 6.0
+    }
+    let fast = evaluate_slo_burn_rate(slo, 0.02, 0.02, 0.01, 0.01)
+    assert fast == .FastBurn { long_rate: 20.0, short_rate: 20.0 }
+    // Brief 5m spike without 1h burn must NOT trigger fast-burn.
+    assert evaluate_slo_burn_rate(slo, 0.001, 0.05, 0.001, 0.001) == .Healthy
+    let slow = evaluate_slo_burn_rate(slo, 0.001, 0.001, 0.008, 0.007)
+    assert slow == .SlowBurn { long_rate: 8.0, short_rate: 7.0 }
+}

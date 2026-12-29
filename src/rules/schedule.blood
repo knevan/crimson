@@ -1,0 +1,95 @@
+namespace crimson.rules
+
+/// Scope targeted by a monotonic maintenance / silence pause (ALR-01).
+@derive(Eq)
+pub enum PauseScope {
+    Global
+    Check { id: str }
+    Rule { id: str }
+    Destination { id: str }
+}
+
+/// Monotonic-clock pause window immune to wall-clock jumps (ALR-01).
+@derive(Eq)
+pub struct PauseWindow {
+    pub id: str
+    pub scope: PauseScope
+    pub start_mono_ms: u64
+    pub duration_ms: u64
+}
+
+pub fn PauseWindow.is_active_at(p: PauseWindow, now_mono_ms: u64) -> bool {
+    if now_mono_ms < p.start_mono_ms {
+        return false
+    }
+    now_mono_ms - p.start_mono_ms < p.duration_ms
+}
+
+pub fn PauseWindow.matches(p: PauseWindow, target: PauseScope) -> bool {
+    match p.scope {
+        .Global => true
+        .Check { id: a } => match target {
+            .Check { id: b } => a == b
+            _ => false
+        }
+        .Rule { id: a } => match target {
+            .Rule { id: b } => a == b
+            _ => false
+        }
+        .Destination { id: a } => match target {
+            .Destination { id: b } => a == b
+            _ => false
+        }
+    }
+}
+
+/// Returns `true` if any active monotonic pause silences `target` at `now_mono_ms`.
+pub fn is_paused(pauses: [PauseWindow], target: PauseScope, now_mono_ms: u64) -> bool {
+    for i in 0..pauses.len() {
+        if pauses[i].is_active_at(now_mono_ms) && pauses[i].matches(target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Suppresses notification for incidents that both opened and resolved strictly inside
+/// the same quiet-hours window (ALR-02).
+pub fn should_suppress_quiet_incident(
+    quiet: crimson.config.QuietHoursConfig,
+    opened_utc_minute: u16,
+    resolved_utc_minute: Option<u16>,
+) -> bool {
+    let opened_quiet = quiet.is_active_at(opened_utc_minute)
+    if !opened_quiet {
+        return false
+    }
+    match resolved_utc_minute {
+        .None => true
+        .Some(res_min) => quiet.is_active_at(res_min)
+    }
+}
+
+test "monotonic pauses resist wall-clock skew and quiet hours suppress transient night noise" {
+    let pauses = [
+        PauseWindow {
+            id: "maint-1"
+            scope: .Rule { id: "high-cpu" }
+            start_mono_ms: 10_000
+            duration_ms: 60_000
+        }
+    ]
+    assert is_paused(pauses, .Rule { id: "high-cpu" }, 20_000)
+    assert !is_paused(pauses, .Rule { id: "high-err" }, 20_000)
+    assert !is_paused(pauses, .Rule { id: "high-cpu" }, 75_000)
+
+    let q = crimson.config.QuietHoursConfig {
+        id: "night"
+        start_minute: 22 * 60
+        end_minute: 6 * 60
+        timezone_offset_minutes: 0
+    }
+    assert should_suppress_quiet_incident(q, 23 * 60, .Some(1 * 60))
+    assert !should_suppress_quiet_incident(q, 23 * 60, .Some(8 * 60))
+    assert !should_suppress_quiet_incident(q, 12 * 60, .Some(13 * 60))
+}
