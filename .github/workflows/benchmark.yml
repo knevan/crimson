@@ -12,6 +12,10 @@ on:
         type: string
         default: "256000"
 
+env:
+  # tursodatabase/turso v0.9.0-pre.11 (SQLite compatibility 3.50.4)
+  TURSO_REV: 55b18a5feb8ee8a016b682a5dbb813a4309fc2b1
+
 jobs:
   platform-bench:
     name: Benchmark (${{ matrix.target }})
@@ -49,15 +53,33 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build embedded TursoDB staticlib
+      - name: Restore cached TursoDB staticlib (min size)
+        id: turso-cache
+        uses: actions/cache@v4
+        with:
+          path: turso/vendor/lib/${{ matrix.turso_lib }}
+          key: turso-${{ matrix.target }}-${{ env.TURSO_REV }}-optz-lto
+
+      - name: Build embedded TursoDB staticlib (min size)
+        if: steps.turso-cache.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "z"
+          CARGO_PROFILE_RELEASE_LTO: "fat"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: |
-          git clone --depth 1 https://github.com/tursodatabase/turso.git /tmp/turso-src
-          CARGO_PROFILE_RELEASE_DEBUG=0 cargo build \
+          git init /tmp/turso-src
+          git -C /tmp/turso-src remote add origin https://github.com/tursodatabase/turso.git
+          git -C /tmp/turso-src fetch --depth 1 origin "${{ env.TURSO_REV }}"
+          git -C /tmp/turso-src checkout --detach FETCH_HEAD
+          cargo build \
             --manifest-path /tmp/turso-src/Cargo.toml \
             -p turso_sqlite3 --release --lib --target ${{ matrix.target }}
-          mkdir -p vendor/lib
-          cp "/tmp/turso-src/target/${{ matrix.target }}/release/${{ matrix.turso_lib }}" "vendor/lib/${{ matrix.turso_lib }}"
+          mkdir -p turso/vendor/lib
+          cp "/tmp/turso-src/target/${{ matrix.target }}/release/${{ matrix.turso_lib }}" "turso/vendor/lib/${{ matrix.turso_lib }}"
+          ls -lh "turso/vendor/lib/${{ matrix.turso_lib }}"
 
       - name: Install Blood toolchain (Linux)
         if: runner.os != 'Windows'

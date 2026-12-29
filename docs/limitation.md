@@ -1,14 +1,16 @@
 # Limitations
 
-This document records Crimson's current real-world limitations, measured caveats, and incomplete surfaces as of `0.1.0` (`blood 0.0.26`, embedded TursoDB `3.50.4`).
+This document records Crimson's current real-world limitations, measured caveats, and incomplete surfaces as of `0.1.0` (`blood 0.0.26`, default pure-Blood `bsqlite`, optional embedded TursoDB `v0.9.0-pre.11` / `3.50.4`).
 
-## 1. Storage & Embedded TursoDB
+## 1. Storage (`bsqlite` Default & Optional TursoDB)
 
-- **Single-process file lock for MVCC:** Verified live on Alpine Linux (`kiri`): while `crimson serve` holds `crimson.db` / `crimson.db-log` open in MVCC mode, running a second OS process such as `crimson db-info --data-dir <same_dir>` fails with `rc=14` (`SQLITE_CANTOPEN`). Concurrent read/write MVCC works across multiple connections inside a **single process**, not across separate OS processes sharing one file.
-- **No Turso Cloud / `libsql` / `sqld` / Hrana:** By design, Crimson targets pure TursoDB (`tursodatabase/turso`) only.
+- **`bsqlite` single-value limit:** Pure-Blood `bsqlite` caps a single stored batch/value at `64 MiB` (`67,107,840` bytes). Default Crimson request limits (`4 MiB` on `serve`, `1 MiB` on `web`) stay well below this bound.
+- **Single-process file lock for optional TursoDB MVCC:** Verified live on Alpine Linux (`kiri`): while a TursoDB-backed `crimson serve` holds `crimson.db` / `crimson.db-log` open in MVCC mode, running a second OS process such as `crimson db-info --data-dir <same_dir>` fails with `rc=14` (`SQLITE_CANTOPEN`). Concurrent read/write MVCC works across multiple connections inside a **single process**, not across separate OS processes sharing one file.
+- **Storage formats are not interchangeable in-place:** Switching between default `bsqlite` (SQLite 3 WAL) and optional TursoDB (`.db-log` MVCC) requires separate `--data-dir` paths or an export/import step.
+- **No Turso Cloud / `libsql` / `sqld` / Hrana:** By design, optional TursoDB support in `turso/` targets pure TursoDB (`tursodatabase/turso`) only.
 - **Self-hosted CDC sync transport not yet wired:** `ConnectionConfig.local_with_sync_server` and `NativeOptions.with_sync_server` validate configuration, but `NativeDriver.sync_cdc` currently returns a placeholder `SyncResult { synced_frames: 0, remote_lag_ms: 0 }` and does not yet perform live HTTP/CDC `push`/`pull` against a remote `--sync-server`.
 - **Local at-rest encryption not yet wired:** `NativeOptions.encryption_key` is validated and wrapped in `std.Redacted<str>`, but key forwarding into TursoDB's C API is not yet wired.
-- **Staticlib build prerequisite:** Developers building from source must supply `vendor/lib/turso_sqlite3.lib` (Windows) or `vendor/lib/libturso_sqlite3.a` (Linux). End users running prebuilt binaries do not need to install TursoDB.
+- **Optional TursoDB staticlib build prerequisite:** Default Crimson builds require zero native DB libraries (`bsqlite` is pure Blood). Developers opting into `turso/` (`crimson.turso`) must supply `turso/vendor/lib/turso_sqlite3.lib` (Windows) or `turso/vendor/lib/libturso_sqlite3.a` (Linux); CI builds and caches minimal-size (`opt-level = "z"`, `lto = "fat"`) staticlibs automatically.
 
 ## 2. Durability & Flush Window
 
@@ -35,7 +37,7 @@ This document records Crimson's current real-world limitations, measured caveats
 - **Long-horizon soak & RSS growth:** In a 15 s soak (`20,767` ingests + `1,038` reads) on Alpine Linux WSL2, FDs stayed flat (`10 -> max 11 -> 10`), while RSS grew from `15.34 MiB` to `32.78 MiB`. Multi-hour soak runs are not yet performed.
 - **External collector & TLS wire testing:** Live testing against external OpenTelemetry Collector, Prometheus `remote_write`, Grafana Alloy `loki.write`, and `openssl s_server` certificate/TLS matrices is not yet automated.
 - **Static Linux binary size & debug symbols:** Windows `turso_sqlite3.lib` builds with debuginfo enabled (`~271 MB` on disk before link), though dead-stripping produces a `15.65 MiB` `crimson.exe`. Linux `libturso_sqlite3.a` is built with `CARGO_PROFILE_RELEASE_DEBUG=0` (`~105 MB` before link, `17.37 MiB` static ELF after link).
-- **Test cache disabled for native FFI:** Because `src/` links a native staticlib (`turso_sqlite3`), `blood test` disables test verdict caching (`native link inputs could not be proved`), so every run executes all 81 tests natively.
+- **Test cache active for default pure-Blood builds:** Default `crimson` no longer links a native staticlib, so `blood test` verdict caching is enabled (`cached=56/81` on incremental runs). The optional `turso/` FFI driver disables caching when linked natively.
 
 ## 5. Known Minor Gaps
 

@@ -2,10 +2,6 @@ namespace crimson
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals } {
     provide { std.tasks.PoolTasks } {
-        provide { std.Unsafe } {
-            provide { crimson.db.turso.TursoC } {
-                crimson.cli.run()
-            }
-        }
+        crimson.cli.run()
     }
 }

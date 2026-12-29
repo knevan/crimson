@@ -87,7 +87,7 @@ pub fn RuntimeStats.empty() -> RuntimeStats {
 }
 
 /// Stateful HTTP/1.1 handler wired directly into `http.serve_on_signals_handler_plain`.
-/// Sends compressed telemetry batches to a bounded channel drained periodically by TursoDB.
+/// Sends compressed telemetry batches to a bounded channel drained periodically to SQLite.
 pub linear struct CrimsonHandler {
     pub tx: std.sync.Sink<crimson.db.TelemetryBatch>
     pub scratch: crimson.pipeline.WorkerScratch
@@ -101,8 +101,8 @@ pub linear struct CrimsonHandler {
     pub stats: RuntimeStats
     pub read_only: bool
     pub today: crimson.core.DayKey
-    pub turso_version: str
-    pub turso_journal_mode: str
+    pub engine_version: str
+    pub journal_mode: str
     pub flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>
     pub flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>
     pub flush_errors: std.sync.Shared<std.sync.Atomic<u64>>
@@ -112,8 +112,8 @@ pub linear struct CrimsonHandler {
 pub fn CrimsonHandler.new(
     move tx: std.sync.Sink<crimson.db.TelemetryBatch>,
     options: ServerOptions,
-    turso_version: str,
-    turso_journal_mode: str,
+    engine_version: str,
+    journal_mode: str,
     move flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
     move flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     move flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -156,8 +156,8 @@ pub fn CrimsonHandler.new(
         }
         read_only: options.read_only
         today: crimson.core.DayKey { year: 2026, month: 12, day: 29 }
-        turso_version: turso_version.clone()
-        turso_journal_mode: turso_journal_mode.clone()
+        engine_version: engine_version.clone()
+        journal_mode: journal_mode.clone()
         flushed_batches: flushed_batches
         flushed_bytes: flushed_bytes
         flush_errors: flush_errors
@@ -184,8 +184,8 @@ pub fn CrimsonHandler.release(move h: CrimsonHandler) {
         stats: _,
         read_only: _,
         today: _,
-        turso_version: _,
-        turso_journal_mode: _,
+        engine_version: _,
+        journal_mode: _,
         node_id: _,
     } = h
     std.sync.Sink.release(move tx)
@@ -220,10 +220,10 @@ priv fn status_json(h: CrimsonHandler) -> str {
     let out = std.bytes.Bytes.with_capacity(384)
     out.push_str("{\"ok\":true,\"version\":\"")
     out.push_str(crimson.version())
-    out.push_str("\",\"storage_engine\":\"turso\",\"journal_mode\":\"")
-    out.push_str(h.turso_journal_mode)
-    out.push_str("\",\"turso_version\":\"")
-    out.push_str(h.turso_version)
+    out.push_str("\",\"storage_engine\":\"bsqlite\",\"journal_mode\":\"")
+    out.push_str(h.journal_mode)
+    out.push_str("\",\"engine_version\":\"")
+    out.push_str(h.engine_version)
     out.push_str("\",\"batches_persisted\":")
     out.push_u64(batches)
     out.push_str(",\"bytes_persisted\":")
@@ -505,13 +505,13 @@ priv fn parse_ipv4_host_u32(host: str) -> u32 fails { crimson.core.Error } {
     (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
 }
 
-priv fn flush_pending_to_turso(
-    turso: crimson.db.turso.NativeDriver,
+priv fn flush_pending_to_db(
+    mut db: crimson.db.sqlite.SqliteDriver,
     mut pending: Vec<crimson.db.TelemetryBatch>,
     flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
     flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { crimson.db.turso.TursoC } {
+) needs { std.sys.Fs } {
     let pending_len = pending.len()
     if pending_len == 0 {
         return
@@ -520,16 +520,15 @@ priv fn flush_pending_to_turso(
     for i in 0..pending_len {
         payload_bytes += pending[i].payload.len()
     }
-    let write_res = try turso.write_batches(pending.view_of())
-    pending.clear()
+    let write_res = try db.write_batches_drain(mut pending)
     match write_res {
         .Ok(outcome) => {
             add_shared_u64(flushed_batches, outcome.inserted)
             if outcome.inserted == pending_len {
                 add_shared_u64(flushed_bytes, payload_bytes)
             } else if outcome.inserted > 0 {
-                // Rare partial-dedupe path: reconcile exact bytes from TursoDB.
-                match try turso.total_bytes() {
+                // Rare partial-dedupe path: reconcile exact bytes from SQLite.
+                match try db.total_bytes() {
                     .Ok(exact_b) => {
                         std.sync.Shared.with(flushed_bytes) { a => a.store(exact_b, .Release) }
                     }
@@ -543,18 +542,18 @@ priv fn flush_pending_to_turso(
     }
 }
 
-/// Drains queued telemetry batches on the calling thread and commits them periodically to TursoDB.
+/// Drains queued telemetry batches on the calling thread and commits them periodically to SQLite.
 /// Bounded latency: flushes whenever `pending.len() >= flush_batch_size` or `flush_interval_ms`
 /// has elapsed since the previous flush, even under continuous traffic.
 priv fn run_periodic_flusher(
     ch: std.sync.Channel<crimson.db.TelemetryBatch>,
-    turso: crimson.db.turso.NativeDriver,
+    mut db: crimson.db.sqlite.SqliteDriver,
     flush_interval_ms: u64,
     flush_batch_size: u64,
     flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
     flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { crimson.db.turso.TursoC, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock } {
     let interval_ms = if flush_interval_ms == 0 { DEFAULT_FLUSH_INTERVAL_MS } else { flush_interval_ms }
     let max_batch = if flush_batch_size == 0 { DEFAULT_FLUSH_BATCH_SIZE } else { flush_batch_size }
     let pending = Vec.with_capacity<crimson.db.TelemetryBatch>(max_batch)
@@ -566,7 +565,7 @@ priv fn run_periodic_flusher(
         let wait_ms = if pending.is_empty() {
             interval_ms
         } else if elapsed_ms >= interval_ms {
-            flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+            flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
             last_flush_ms = now_ms
             interval_ms
         } else {
@@ -578,13 +577,13 @@ priv fn run_periodic_flusher(
                 match err {
                     .Timeout => {
                         if !pending.is_empty() {
-                            flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                            flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
                             last_flush_ms = std.sys.Clock.now() / 1_000_000
                         }
                     }
                     .Closed => {
                         let _ = ch.drain(mut pending)
-                        flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                        flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
                         break
                     }
                 }
@@ -598,7 +597,7 @@ priv fn run_periodic_flusher(
                 let after_ms = std.sys.Clock.now() / 1_000_000
                 let after_elapsed = if after_ms >= last_flush_ms { after_ms - last_flush_ms } else { 0 }
                 if pending.len() >= max_batch || after_elapsed >= interval_ms {
-                    flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                    flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
                     last_flush_ms = after_ms
                 }
             }
@@ -1309,11 +1308,11 @@ priv fn run_http_listener_loop(
     }
 }
 
-/// Starts the live HTTP server for `crimson serve` or `crimson web` backed by embedded TursoDB
+/// Starts the live HTTP server for `crimson serve` or `crimson web` backed by pure-Blood `bsqlite`
 /// with a dedicated periodic batch flusher on the main thread.
 pub fn run_http_server(
     options: ServerOptions,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, crimson.db.turso.TursoC, std.Unsafe } fails { crimson.core.Error } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { crimson.core.Error } {
     let auth_cfg = crimson.pipeline.IngestAuthConfig.from_secret(
         options.ingest_token.clone(),
         options.allow_insecure_non_loopback,
@@ -1325,14 +1324,11 @@ pub fn run_http_server(
         e => fail crimson.core.Error.storage("failed to create data_dir '${options.data_dir}': ${std.text.show(e)}")
     }
     let db_path = std.path.join(options.data_dir, "crimson.db")
-    let turso = crimson.db.turso.NativeDriver.open(crimson.db.turso.NativeOptions.local_mvcc(db_path))?
-    defer {
-        turso.close()
-    }
-    let turso_ver = turso.libversion()
-    let turso_mode = turso.journal_mode()?
-    let turso_batches = turso.batch_count()?
-    let turso_bytes = turso.total_bytes()?
+    let db = crimson.db.sqlite.SqliteDriver.open(db_path, 5000)?
+    let engine_ver = db.libversion()
+    let engine_mode = db.journal_mode() catch { crimson.core.Error { .. } => "wal" }
+    let init_batches = db.batch_count() catch { crimson.core.Error { .. } => 0 }
+    let init_bytes = db.total_bytes() catch { crimson.core.Error { .. } => 0 }
 
     // Best-effort initial Linux host metrics snapshot (no-op on Windows).
     let init_host_mem: u64 = match try crimson.probe.host.collect_linux_host_metrics() {
@@ -1340,17 +1336,23 @@ pub fn run_http_server(
         .Err(_) => 0
     }
 
-    let addr = parse_ipv4_host_u32(options.host)?
+    let addr = match try parse_ipv4_host_u32(options.host) {
+        .Ok(a) => a
+        .Err(e) => {
+            crimson.db.sqlite.SqliteDriver.close(move db)
+            fail e
+        }
+    }
     let auto_shards = std.num.clamp(std.tasks.Tasks.width(), 1u64, 16u64)
     let desired_shards = if options.shards == 0 { auto_shards } else { std.num.clamp(options.shards, 1u64, 16u64) }
     let mode_label = if options.read_only { "web" } else { "serve" }
     let _ = try std.sys.Stdio.write_out(
-        "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: turso ${turso_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(turso_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)})\n"
+        "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: bsqlite ${engine_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(init_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)})\n"
     )
 
     let ch = std.sync.Channel.new<crimson.db.TelemetryBatch>(DEFAULT_FLUSH_QUEUE_CAP)
-    let flushed_batches = std.sync.Shared.new_atomic<u64>(turso_batches)
-    let flushed_bytes = std.sync.Shared.new_atomic<u64>(turso_bytes)
+    let flushed_batches = std.sync.Shared.new_atomic<u64>(init_batches)
+    let flushed_bytes = std.sync.Shared.new_atomic<u64>(init_bytes)
     let flush_errors = std.sync.Shared.new_atomic<u64>(0)
     let stop_flag = std.sync.Atomic.new<bool>(false)
     let srv_port = options.port
@@ -1368,12 +1370,12 @@ pub fn run_http_server(
         let h = CrimsonHandler.new(
             move stx,
             options.clone(),
-            turso_ver.clone(),
-            turso_mode.clone(),
+            engine_ver.clone(),
+            engine_mode.clone(),
             move sfb,
             move sfby,
             move sfe,
-            turso_batches,
+            init_batches,
             node_id,
         )
         h.stats.host_mem_available_bytes = init_host_mem
@@ -1398,7 +1400,7 @@ pub fn run_http_server(
         }
         run_periodic_flusher(
             ch,
-            turso,
+            mut db,
             options.flush_interval_ms,
             options.flush_batch_size,
             flushed_batches,
@@ -1407,6 +1409,7 @@ pub fn run_http_server(
         )
         srv_task.join()
     }
+    crimson.db.sqlite.SqliteDriver.close(move db)
     std.sync.Channel.close_drain(move prebuilt) { move h => h.release() }
     std.sync.Channel.release(move ch)
     std.sync.Shared.release_atomic(move flushed_batches)
@@ -1415,24 +1418,22 @@ pub fn run_http_server(
     server_res?
 }
 
-/// Returns a compact JSON summary of the embedded TursoDB database in `data_dir`.
+/// Returns a compact JSON summary of the SQLite (`bsqlite`) database in `data_dir`.
 pub fn format_db_info_json(
     data_dir: str,
-) -> str needs { std.sys.Fs, crimson.db.turso.TursoC, std.Unsafe } fails { crimson.core.Error } {
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
     std.sys.Fs.make_dir_all(data_dir) catch {
         e => fail crimson.core.Error.storage("failed to create data_dir '${data_dir}': ${std.text.show(e)}")
     }
     let db_path = std.path.join(data_dir, "crimson.db")
-    let turso = crimson.db.turso.NativeDriver.open(crimson.db.turso.NativeOptions.local_mvcc(db_path))?
-    defer {
-        turso.close()
-    }
-    let ver = turso.libversion()
-    let mode = turso.journal_mode()?
-    let batches = turso.batch_count()?
-    let bytes = turso.total_bytes()?
+    let db = crimson.db.sqlite.SqliteDriver.open(db_path, 5000)?
+    let ver = db.libversion()
+    let mode = db.journal_mode() catch { crimson.core.Error { .. } => "wal" }
+    let batches = db.batch_count() catch { crimson.core.Error { .. } => 0 }
+    let bytes = db.total_bytes() catch { crimson.core.Error { .. } => 0 }
+    crimson.db.sqlite.SqliteDriver.close(move db)
     let out = std.bytes.Bytes.with_capacity(192)
-    out.push_str("{\"engine\":\"turso\",\"journal_mode\":")
+    out.push_str("{\"engine\":\"bsqlite\",\"journal_mode\":")
     std.json.push_str_with(mut out, mode, std.json.PutStrOptions {})
     out.push_str(",\"libversion\":")
     std.json.push_str_with(mut out, ver, std.json.PutStrOptions {})
@@ -1444,31 +1445,40 @@ pub fn format_db_info_json(
     std.json.push_str_with(mut out, db_path, std.json.PutStrOptions {})
     out.push_str("}")
     out.to_str() catch {
-        std.Malformed { .. } => "{\"engine\":\"turso\"}"
+        std.Malformed { .. } => "{\"engine\":\"bsqlite\"}"
     }
 }
 
-/// Runs the live JSON-RPC 2.0 MCP server over `stdin`/`stdout` backed by embedded TursoDB MVCC.
+/// Runs the live JSON-RPC 2.0 MCP server over `stdin`/`stdout` backed by pure-Blood `bsqlite`.
 pub fn run_mcp_stdio(
     data_dir: str,
-) needs { std.sys.Fs, std.sys.Stdio, crimson.db.turso.TursoC, std.Unsafe } fails { crimson.core.Error } {
+) needs { std.sys.Fs, std.sys.Stdio } fails { crimson.core.Error } {
     std.sys.Fs.make_dir_all(data_dir) catch {
         e => fail crimson.core.Error.storage("failed to create data_dir '${data_dir}': ${std.text.show(e)}")
     }
     let db_path = std.path.join(data_dir, "crimson.db")
-    let turso = crimson.db.turso.NativeDriver.open(crimson.db.turso.NativeOptions.local_mvcc(db_path))?
-    defer {
-        turso.close()
+    let db = crimson.db.sqlite.SqliteDriver.open(db_path, 5000)?
+    let catalog = match try crimson.mcp.build_readonly_catalog() {
+        .Ok(c) => c
+        .Err(e) => {
+            crimson.db.sqlite.SqliteDriver.close(move db)
+            fail e
+        }
     }
-    let catalog = crimson.mcp.build_readonly_catalog()?
     let session = mcp.Session.new(
         mcp.Session.Config.new("crimson", crimson.version()),
         move catalog,
     ) catch {
-        e => fail crimson.core.Error.invalid_config("failed to start MCP session: ${std.text.show(e)}")
+        e => {
+            crimson.db.sqlite.SqliteDriver.close(move db)
+            fail crimson.core.Error.invalid_config("failed to start MCP session: ${std.text.show(e)}")
+        }
     }
     let framer = mcp.LineFramer.new(1024 * 1024) catch {
-        e => fail crimson.core.Error.invalid_config("failed to init MCP framer: ${std.text.show(e)}")
+        e => {
+            crimson.db.sqlite.SqliteDriver.close(move db)
+            fail crimson.core.Error.invalid_config("failed to init MCP framer: ${std.text.show(e)}")
+        }
     }
     let in_buf = std.bytes.Bytes.with_capacity(4096)
     let line_buf = std.bytes.Bytes.with_capacity(4096)
@@ -1476,7 +1486,10 @@ pub fn run_mcp_stdio(
     loop {
         in_buf.clear()
         let n = std.sys.Stdio.read_in(mut in_buf) catch {
-            e => fail crimson.core.Error.transport("MCP stdin read error: ${std.text.show(e)}")
+            e => {
+                crimson.db.sqlite.SqliteDriver.close(move db)
+                fail crimson.core.Error.transport("MCP stdin read error: ${std.text.show(e)}")
+            }
         }
         if n == 0 {
             break
@@ -1488,10 +1501,10 @@ pub fn run_mcp_stdio(
             line_buf.clear()
             if ev is .Some(event) {
                 if event is .CallTool { call } {
-                    let batches = turso.batch_count() catch { crimson.core.Error { .. } => 0 }
-                    let bytes = turso.total_bytes() catch { crimson.core.Error { .. } => 0 }
-                    let mode = turso.journal_mode() catch { crimson.core.Error { .. } => "mvcc" }
-                    let text = "{\"storage_engine\":\"turso\",\"journal_mode\":\"${mode}\",\"batches_persisted\":${std.text.show(batches)},\"bytes_persisted\":${std.text.show(bytes)}}"
+                    let batches = db.batch_count() catch { crimson.core.Error { .. } => 0 }
+                    let bytes = db.total_bytes() catch { crimson.core.Error { .. } => 0 }
+                    let mode = db.journal_mode() catch { crimson.core.Error { .. } => "wal" }
+                    let text = "{\"storage_engine\":\"bsqlite\",\"journal_mode\":\"${mode}\",\"batches_persisted\":${std.text.show(batches)},\"bytes_persisted\":${std.text.show(bytes)}}"
                     let result = crimson.mcp.frame_untrusted_payload(call.name, text, crimson.mcp.SafetyOptions.strict())
                     let _ = session.reply_tool(call.id, move result)
                 }
@@ -1501,9 +1514,13 @@ pub fn run_mcp_stdio(
                 let payload = out_msgs[i].bytes.clone()
                 payload.push_byte(10u8)
                 std.sys.Stdio.write_out(payload.view_of()) catch {
-                    e => fail crimson.core.Error.transport("MCP stdout write error: ${std.text.show(e)}")
+                    e => {
+                        crimson.db.sqlite.SqliteDriver.close(move db)
+                        fail crimson.core.Error.transport("MCP stdout write error: ${std.text.show(e)}")
+                    }
                 }
             }
         }
     }
+    crimson.db.sqlite.SqliteDriver.close(move db)
 }

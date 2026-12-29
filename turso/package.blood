@@ -1,0 +1,44 @@
+Package {
+    name: "crimson.turso"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "crimson", source: .Path { path: ".." } }
+    ]
+    grants: [
+        Grant { via: ["crimson", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["crimson", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "turso_enable_experimental"
+            "sqlite3_initialize"
+            "sqlite3_open"
+            "sqlite3_close"
+            "sqlite3_busy_timeout"
+            "sqlite3_exec"
+            "sqlite3_prepare_v2"
+            "sqlite3_step"
+            "sqlite3_reset"
+            "sqlite3_finalize"
+            "sqlite3_bind_int64"
+            "sqlite3_bind_text"
+            "sqlite3_bind_blob"
+            "sqlite3_column_int64"
+            "sqlite3_column_bytes"
+            "sqlite3_column_text"
+            "sqlite3_column_blob"
+            "sqlite3_errcode"
+            "sqlite3_changes64"
+            "sqlite3_libversion"
+        ]
+        windows: Link {
+            libs: ["turso_sqlite3", "ws2_32", "bcrypt", "userenv", "ntdll", "advapi32"]
+            lib_dirs: ["vendor/lib"]
+        }
+        linux: Link {
+            libs: ["turso_sqlite3", "pthread", "dl", "m"]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

@@ -225,7 +225,7 @@ priv fn self_check_defaults() -> bool {
     ok_local && ok_sync && ok_day && ok_budget && ok_range && ok_counters
 }
 
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, crimson.db.turso.TursoC, std.Unsafe } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
     let parsed = parse_cli(std.os.args())
     let env_token: Option<std.Redacted<str>> = if parsed.auth_token_env.is_empty() {
         .None
