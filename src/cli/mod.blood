@@ -378,7 +378,7 @@ priv fn self_check_defaults() -> bool {
     ok_local && ok_sync && ok_day && ok_budget && ok_range && ok_counters
 }
 
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, crimson.db.DbBackend } {
     let parsed = parse_cli(std.os.args())
     let env_token: Option<std.Redacted<str>> = if parsed.auth_token_env.is_empty() {
         .None
@@ -512,7 +512,7 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
             }
             .Help => {
                 std.sys.Stdio.write_out(
-                    "${crimson.name()} ${crimson.version()} — Pure-Blood SQLite (bsqlite) observability engine\n"
+                    "${crimson.name()} ${crimson.version()} (${crimson.db.DbBackend.engine_name()}) observability engine\n"
                 )?
                 std.sys.Stdio.write_out(
                     "usage: crimson [--json] [--data-dir DIR] <serve|web|mcp|logs|spans|metrics|services|service|patterns|errors|deploys|uptime|slo|export|query|db-info|check-config|version>\n"

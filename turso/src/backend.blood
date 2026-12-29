@@ -1,0 +1,155 @@
+namespace crimson.db.turso
+
+/// Cached prepared statements for one embedded TursoDB connection.
+@derive(Copy)
+priv struct TursoHandle {
+    db: u64
+    batch_stmt: u64
+    rollup_stmt: u64
+    trace_stmt: u64
+    sel_tok_stmt: u64
+    ups_tok_stmt: u64
+}
+
+priv fn turso_close_handle_struct(h: TursoHandle) needs { TursoC } {
+    ffi_finalize_stmt(h.ups_tok_stmt)
+    ffi_finalize_stmt(h.sel_tok_stmt)
+    ffi_finalize_stmt(h.trace_stmt)
+    ffi_finalize_stmt(h.rollup_stmt)
+    ffi_finalize_stmt(h.batch_stmt)
+    ffi_close(h.db)
+}
+
+priv fn turso_open_slot(path: str, mvcc_enabled: bool, busy_timeout_ms: u64, apply_schema: bool) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    if path.trim().is_empty() {
+        fail crimson.core.Error.invalid_config("TursoDB database path must not be empty")
+    }
+    let db = ffi_open(path, mvcc_enabled, busy_timeout_ms)?
+    let h = TursoHandle {
+        db: db
+        batch_stmt: 0
+        rollup_stmt: 0
+        trace_stmt: 0
+        sel_tok_stmt: 0
+        ups_tok_stmt: 0
+    }
+    let init_res = try {
+        if apply_schema {
+            ffi_apply_schema(db)?
+            h.batch_stmt = ffi_prepare_insert_batch(db)?
+            h.rollup_stmt = ffi_prepare_insert_rollup(db)?
+            h.trace_stmt = ffi_prepare_insert_trace_idx(db)?
+            h.sel_tok_stmt = ffi_prepare_select_token(db)?
+            h.ups_tok_stmt = ffi_prepare_upsert_token(db)?
+        }
+    }
+    if init_res is .Err(e) {
+        turso_close_handle_struct(h)
+        fail e
+    }
+    match std.hot.try_box_new<TursoHandle>(h) {
+        .Ok(raw) => raw
+        .Err(back) => {
+            turso_close_handle_struct(back)
+            fail crimson.core.Error.storage("failed to allocate TursoDB handle slot")
+        }
+    }
+}
+
+/// Native embedded **TursoDB** (`turso_sqlite3`, MVCC) implementation of `crimson.db.DbBackend`.
+/// Keeps cached prepared statements and `SQLITE_STATIC` zero-copy binds for maximum ingest speed.
+pub layer TursoBackend: crimson.db.DbBackend needs { TursoC, std.Unsafe } {
+    fn engine_name() -> str {
+        "turso"
+    }
+    fn open_rw(path: str, busy_timeout_ms: u64) -> u64 fails { crimson.core.Error } {
+        turso_open_slot(path, true, busy_timeout_ms, true)?
+    }
+    fn open_ro(path: str) -> u64 fails { crimson.core.Error } {
+        turso_open_slot(path, true, 5000, false)?
+    }
+    fn close(handle: u64) {
+        if handle == 0 {
+            return
+        }
+        if std.hot.try_box_into_inner<TursoHandle>(handle) is .Some(h) {
+            turso_close_handle_struct(h)
+        }
+    }
+    fn libversion(_handle: u64) -> str {
+        ffi_libversion()
+    }
+    fn journal_mode(handle: u64) -> str fails { crimson.core.Error } {
+        let h = std.hot.box_take<TursoHandle>(handle)
+        let res = try { ffi_query_journal_mode(h.db)? }
+        std.hot.box_put<TursoHandle>(handle, h)
+        res?
+    }
+    fn exec(handle: u64, sql: str) fails { crimson.core.Error } {
+        let h = std.hot.box_take<TursoHandle>(handle)
+        let res = try { ffi_exec(h.db, sql)? }
+        std.hot.box_put<TursoHandle>(handle, h)
+        res?
+    }
+    fn exec_params(handle: u64, sql: str, params: [crimson.db.SqlVal]) -> i64 fails { crimson.core.Error } {
+        let h = std.hot.box_take<TursoHandle>(handle)
+        let res = try { ffi_exec_params(h.db, sql, params)? }
+        std.hot.box_put<TursoHandle>(handle, h)
+        res?
+    }
+    fn query(handle: u64, sql: str) -> crimson.db.SqlRows fails { crimson.core.Error } {
+        let h = std.hot.box_take<TursoHandle>(handle)
+        let res = try { ffi_query(h.db, sql)? }
+        std.hot.box_put<TursoHandle>(handle, h)
+        res?
+    }
+    fn query_params(handle: u64, sql: str, params: [crimson.db.SqlVal]) -> crimson.db.SqlRows fails { crimson.core.Error } {
+        let h = std.hot.box_take<TursoHandle>(handle)
+        let res = try { ffi_query_params(h.db, sql, params)? }
+        std.hot.box_put<TursoHandle>(handle, h)
+        res?
+    }
+    fn write_batches_borrowed(
+        handle: u64,
+        batches: [crimson.db.TelemetryBatch],
+    ) -> crimson.db.WriteOutcome fails { crimson.core.Error } {
+        let h = std.hot.box_take<TursoHandle>(handle)
+        let res = try {
+            ffi_write_batches_atomic(
+                h.db,
+                h.batch_stmt,
+                h.rollup_stmt,
+                h.trace_stmt,
+                h.sel_tok_stmt,
+                h.ups_tok_stmt,
+                batches,
+                [],
+            )?
+        }
+        std.hot.box_put<TursoHandle>(handle, h)
+        res?
+    }
+    fn write_batches_atomic(
+        handle: u64,
+        mut batches: Vec<crimson.db.TelemetryBatch>,
+        mut indices: Vec<crimson.db.BatchIndexEntry>,
+    ) -> crimson.db.WriteOutcome fails { crimson.core.Error } {
+        let h = std.hot.box_take<TursoHandle>(handle)
+        let res = try {
+            ffi_write_batches_atomic(
+                h.db,
+                h.batch_stmt,
+                h.rollup_stmt,
+                h.trace_stmt,
+                h.sel_tok_stmt,
+                h.ups_tok_stmt,
+                batches.view_of(),
+                indices.view_of(),
+            )?
+        }
+        batches.clear()
+        indices.clear()
+        std.hot.box_put<TursoHandle>(handle, h)
+        res?
+    }
+}

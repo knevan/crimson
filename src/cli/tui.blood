@@ -51,7 +51,7 @@ pub fn render_tui_frame(
     mut db: crimson.db.sqlite.SqliteDriver,
     view: TuiView,
     clear_screen: bool,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let out = std.bytes.Bytes.with_capacity(2048)
     if clear_screen {
         out.push_str("\x1b[2J\x1b[H")
@@ -74,7 +74,9 @@ pub fn render_tui_frame(
     out.push_str(crimson.version())
     out.push_str("\x1b[0m  |  view: \x1b[1m")
     out.push_str(tui_view_name(view))
-    out.push_str("\x1b[0m  |  engine: bsqlite (")
+    out.push_str("\x1b[0m  |  engine: ")
+    out.push_str(crimson.db.DbBackend.engine_name())
+    out.push_str(" (")
     out.push_str(mode)
     out.push_str(")  |  batches: ")
     out.push_u64(batches)
@@ -211,7 +213,7 @@ pub fn run_tui(
     view: TuiView,
     once: bool,
     refresh_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { crimson.core.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_refresh = std.num.clamp(refresh_ms, 250u64, 60_000u64)
     loop {
         let frame = crimson.server.with_readonly_db(data_dir) { mut db =>

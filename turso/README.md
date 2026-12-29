@@ -6,15 +6,17 @@ Keeping it separate lets default `blood check`, `blood test`, and `blood build` 
 
 ## Static Library in CI
 
-Both `.github/workflows/release.yml` and `.github/workflows/benchmark.yml` build and cache the smallest-size `turso_sqlite3` static library into `turso/vendor/lib/` using:
+Both `.github/workflows/release.yml` and `.github/workflows/benchmark.yml` build and cache the `turso_sqlite3` static library into `turso/vendor/lib/` using:
 
-- `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`
+- `CARGO_PROFILE_RELEASE_OPT_LEVEL=3`
 - `CARGO_PROFILE_RELEASE_LTO=fat`
 - `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`
 - `CARGO_PROFILE_RELEASE_DEBUG=0`
 - `CARGO_PROFILE_RELEASE_STRIP=symbols`
 
-And upload it as the `turso-staticlib-<target>` artifact.
+And upload it as the `turso-staticlib-<target>` artifact (target-qualified filenames in `release.yml`).
+
+Once both `workspace.blood` and `turso/src/main.blood` (entry `crimson.turso.main`) are present at the repo root, `.github/workflows/release.yml` automatically builds and publishes the additional `crimson-turso-*` portable and `BLOOD_CPU=native` binaries (`--release --opt 3 --lto full`) reusing the cached `turso/vendor/lib/` static library.
 
 ## Using in a Blood Workspace
 

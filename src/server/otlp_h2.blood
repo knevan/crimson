@@ -403,9 +403,9 @@ pub fn GrpcH2Session.feed(
     }
 }
 
-priv fn make_test_handler() -> (CrimsonHandler, std.sync.Channel<crimson.db.TelemetryBatch>, std.sync.Channel<crimson.db.sqlite.BatchIndexEntry>, std.sync.Channel<HeartbeatEvent>, std.sync.Channel<LiveQueryRequest>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>) {
+priv fn make_test_handler() -> (CrimsonHandler, std.sync.Channel<crimson.db.TelemetryBatch>, std.sync.Channel<crimson.db.BatchIndexEntry>, std.sync.Channel<HeartbeatEvent>, std.sync.Channel<LiveQueryRequest>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>) {
     let ch = std.sync.Channel.new<crimson.db.TelemetryBatch>(16)
-    let idx_ch = std.sync.Channel.new<crimson.db.sqlite.BatchIndexEntry>(16)
+    let idx_ch = std.sync.Channel.new<crimson.db.BatchIndexEntry>(16)
     let hb_ch = std.sync.Channel.new<HeartbeatEvent>(16)
     let q_ch = std.sync.Channel.new<LiveQueryRequest>(16)
     let fb = std.sync.Shared.new_atomic<u64>(0)

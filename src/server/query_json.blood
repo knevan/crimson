@@ -66,7 +66,7 @@ pub fn format_batches_json(batches: [crimson.db.sqlite.StoredBatch], max_payload
 pub fn query_logs_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     p: LiveQueryParams,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let filter = if !p.text.is_empty() { p.text } else { p.service }
     let items = db.query_batches(.Some(.Logs), filter, p.limit)?
     format_batches_json(items.view_of(), 4096)
@@ -76,7 +76,7 @@ pub fn query_logs_json(
 pub fn query_spans_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     p: LiveQueryParams,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     if !p.trace_id.is_empty() {
         let items = db.query_trace_by_id(p.trace_id, p.limit)?
         return format_batches_json(items.view_of(), 4096)
@@ -94,7 +94,7 @@ pub fn query_spans_json(
 pub fn query_metrics_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     p: LiveQueryParams,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let filter = if !p.text.is_empty() { p.text } else { p.service }
     let items = db.query_batches(.Some(.Metrics), filter, p.limit)?
     format_batches_json(items.view_of(), 4096)
@@ -104,7 +104,7 @@ pub fn query_metrics_json(
 pub fn query_services_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     service_filter: str,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let rollups = db.query_rollups(500)?
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"rollup_count\":")
@@ -150,7 +150,7 @@ pub fn query_services_json(
 pub fn query_patterns_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     limit: u64,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let items = db.query_batches(.Some(.Logs), "", if limit == 0 { 100u64 } else { limit })?
     let miner = crimson.analytics.PatternMiner.new(crimson.analytics.DEFAULT_MAX_LOG_PATTERNS)
     for i in 0..items.len() {
@@ -184,7 +184,7 @@ pub fn query_patterns_json(
 pub fn query_errors_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     limit: u64,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let errs = db.query_errors(limit)?
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"count\":")
@@ -216,7 +216,7 @@ pub fn query_errors_json(
 /// Formats uptime probe states and recent incidents from `uptime_state` and `incidents`.
 pub fn query_uptime_json(
     mut db: crimson.db.sqlite.SqliteDriver,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let checks = db.query_uptime()?
     let incs = db.query_incidents(50)?
     let out = std.bytes.Bytes.with_capacity(256)
@@ -268,7 +268,7 @@ pub fn query_uptime_json(
 /// Formats SLO summary computed from persisted `uptime_state` and `batch_rollups`.
 pub fn query_slo_json(
     mut db: crimson.db.sqlite.SqliteDriver,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let checks = db.query_uptime()?
     let healthy: u64 = 0
     let total = checks.len()
@@ -302,7 +302,7 @@ pub fn query_slo_json(
 pub fn query_deploys_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     limit: u64,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let rollups = db.query_rollups(if limit == 0 { 200u64 } else { limit })?
     let out = std.bytes.Bytes.with_capacity(192)
     out.push_str("{\"rollups_scanned\":")
@@ -317,7 +317,7 @@ pub fn query_deploys_json(
 pub fn query_export_ndjson(
     mut db: crimson.db.sqlite.SqliteDriver,
     limit: u64,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let batches = db.query_batches(.None, "", if limit == 0 { 100u64 } else { limit })?
     let out = std.bytes.Bytes.with_capacity(512)
     for i in 0..batches.len() {
@@ -342,7 +342,7 @@ pub fn dispatch_mcp_tool(
     mut db: crimson.db.sqlite.SqliteDriver,
     tool_name: str,
     params: LiveQueryParams,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     match tool_name {
         "search_logs" => query_logs_json(mut db, params)?
         "list_log_patterns" => query_patterns_json(mut db, params.limit)?
@@ -360,7 +360,7 @@ pub fn dispatch_mcp_tool(
             let batches = db.batch_count()?
             let bytes = db.total_bytes()?
             let mode = db.journal_mode() catch { crimson.core.Error { .. } => "wal" }
-            "{\"ok\":true,\"storage_engine\":\"bsqlite\",\"journal_mode\":\"${mode}\",\"batches_persisted\":${std.text.show(batches)},\"bytes_persisted\":${std.text.show(bytes)}}"
+            "{\"ok\":true,\"storage_engine\":\"${crimson.db.DbBackend.engine_name()}\",\"journal_mode\":\"${mode}\",\"batches_persisted\":${std.text.show(batches)},\"bytes_persisted\":${std.text.show(bytes)}}"
         }
         _ => "{\"error\":\"unknown read-only tool\"}"
     }
@@ -370,7 +370,7 @@ pub fn dispatch_mcp_tool(
 pub fn query_prom_matrix_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     p: LiveQueryParams,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let rollups = db.query_rollups(if p.limit == 0 { 100u64 } else { p.limit })?
     let metric_name = if p.text.is_empty() { "crimson_batch_max_severity" } else { p.text }
     let out = std.bytes.Bytes.with_capacity(256)
@@ -401,7 +401,7 @@ pub fn query_prom_matrix_json(
 pub fn query_loki_streams_json(
     mut db: crimson.db.sqlite.SqliteDriver,
     p: LiveQueryParams,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let filter = if !p.text.is_empty() { p.text } else { p.service }
     let items = db.query_batches(.Some(.Logs), filter, p.limit)?
     let out = std.bytes.Bytes.with_capacity(512)
@@ -438,15 +438,15 @@ pub fn query_prom_labels_json() -> str {
 }
 
 /// Formats a Grafana-compatible Prometheus `/api/v1/status/buildinfo` response.
-pub fn query_prom_buildinfo_json() -> str {
-    "{\"status\":\"success\",\"data\":{\"version\":\"${crimson.version()}\",\"application\":\"crimson\",\"storage\":\"bsqlite\"}}"
+pub fn query_prom_buildinfo_json() -> str needs { crimson.db.DbBackend } {
+    "{\"status\":\"success\",\"data\":{\"version\":\"${crimson.version()}\",\"application\":\"crimson\",\"storage\":\"${crimson.db.DbBackend.engine_name()}\"}}"
 }
 
 /// Opens `data_dir/crimson.db` read-only and executes a live query closure safely.
 pub fn with_readonly_db(
     data_dir: str,
     f: |mut crimson.db.sqlite.SqliteDriver| -> Result<str, crimson.core.Error> from { f },
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let db_path = std.path.join(data_dir, "crimson.db")
     let db = crimson.db.sqlite.SqliteDriver.open_ro(db_path)?
     let res = f(mut db)

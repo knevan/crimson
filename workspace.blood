@@ -1,0 +1,7 @@
+Workspace {
+    members: [".", "turso"]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

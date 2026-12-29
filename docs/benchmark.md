@@ -2,11 +2,13 @@
 
 All numbers below were measured directly from real Crimson builds and container runs—zero extrapolated or fabricated figures.
 
-## Release Platform Matrix (`bsqlite` default, CI Runs `52557478534` & `52560134307`)
+## Release Platform Matrix (`bsqlite` default, latest CI Run `52569871845`)
 
-Workflow: [../.github/workflows/benchmark.yml](../.github/workflows/benchmark.yml) (`workflow_dispatch`, `blood 0.0.26`, `bsqlite` WAL, auto-sharded `shards: 4` on GitHub Actions runners, Python `http.client` 8 threads × 128 spans/req = **`256,000` spans**).
+Workflow: [../.github/workflows/benchmark.yml](../.github/workflows/benchmark.yml) (`workflow_dispatch`, `blood 0.0.26`, `bsqlite` WAL, auto-sharded `shards: 4` on GitHub Actions runners, Python `http.client` 8 threads × 128 spans/req = **`256,000` spans**, i.e., `2,000` batched HTTP requests).
 
-### Run `52569871845` — `--release --opt 3 --lto full` + Linux `io_uring` (`CrimsonUringApp`) + `CachePadded` + `@inline` (commit `060b704`, all jobs passed)
+> **Note on `spans/s` vs `req/s` (TPS):** `benchmark.yml` reports **`spans/s`** with `128` spans per HTTP request (`spans/s = req/s × 128`), so `740,357 spans/s` corresponds to `~5,784 req/s` and `1,509,082 spans/s` corresponds to `~11,790 req/s`. By contrast, `scripts/stress_flood.py` sends single-event requests (plus concurrent `413` >4 MiB and malformed `400` probes), so its output is measured directly in `req/s` (TPS).
+
+### Run `52569871845` — `--release --opt 3 --lto full` + Linux `io_uring` (`CrimsonUringApp`) + `CachePadded` + `@inline` (commit `060b704`, latest benchmark CI, all jobs passed)
 
 Run: https://github.com/knevan/crimson/actions/runs/52569871845
 
@@ -46,6 +48,29 @@ Run: https://github.com/knevan/crimson/actions/runs/52557478534
 | **Linux x86-64 glibc** (`x86_64-unknown-linux-gnu`) | **6.11 MiB** (`6,402,448` B) | **755,199** | `0.339 s` | **13.65 B** | `3,493,576` B | `2.2–2.5 MiB` |
 | **Linux ARM64** (`aarch64-unknown-linux-gnu`) | **5.33 MiB** (`5,593,608` B) | **596,166** | `0.429 s` | **13.47 B** | `3,448,256` B | `1.7–2.0 MiB` |
 | **Linux x86-64 musl** (`x86_64-unknown-linux-musl`) | **6.14 MiB** (`6,442,800` B) | **787,377** | `0.325 s` | **13.39 B** | `3,427,656` B | `2.2–2.5 MiB` |
+
+### Release `v0.1.0` Artifact Sizes (CI Run `52588445616`, commit `cb6d6b5`, `--release --opt 3 --lto full`)
+
+Run: https://github.com/knevan/crimson/actions/runs/52588445616  
+Release: https://github.com/knevan/crimson/releases/tag/v0.1.0
+
+*(Reflects the feature-complete `v0.1.0` build including live SQL-backed CLI/API queries, OTLP/gRPC over `h2c`, IPv6 bind, `crimson tui`, Grafana-compatible endpoints, probes, and alerting.)*
+
+| Target | Portable Binary | `BLOOD_CPU=native` Binary | TursoDB Staticlib (`opt-level=z`, `lto=fat`) |
+| --- | ---: | ---: | ---: |
+| **Windows x86-64** (`x86_64-pc-windows-msvc`) | **8.74 MiB** (`9,160,192` B) | **8.85 MiB** (`9,283,584` B) | **119.73 MiB** (`125,542,772` B) |
+| **Linux x86-64 glibc** (`x86_64-unknown-linux-gnu`) | **8.60 MiB** (`9,021,496` B) | **8.72 MiB** (`9,147,192` B) | **129.24 MiB** (`135,522,662` B) |
+| **Linux ARM64** (`aarch64-unknown-linux-gnu`) | **7.63 MiB** (`7,998,128` B) | **7.68 MiB** (`8,049,840` B) | **138.05 MiB** (`144,757,240` B) |
+| **Linux x86-64 musl** (`x86_64-unknown-linux-musl`) | **8.62 MiB** (`9,039,624` B) | **8.62 MiB** (`9,039,624` B) | **129.23 MiB** (`135,506,134` B) |
+
+### Local `DbBackend` Verification (`crimson` `bsqlite` vs `crimson-turso` MVCC, Windows x86-64, `--release --opt 3`)
+
+Measured locally after extracting `crimson.db.DbBackend` using `scripts/stress_flood.py --clients 64 --duration-s 3 --shards 4` (single-event HTTP requests + `413`/`400` checks; **not** 128-span batches):
+
+| Binary | Size | `req/s` (`200 OK`) | `batches_persisted` | `flush_dropped` | `flush_errors` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `crimson-bsq.exe` (`bsqlite` WAL, 64-row multi-INSERT) | **8.44 MiB** (`8,853,504` B) | **4,268** (`12,877` req) | **6,665** | 896 | 0 |
+| `crimson-turso.exe` (`turso_sqlite3` MVCC, `v0.1.0` `opt-level=z` staticlib) | **12.90 MiB** (`13,522,432` B) | **4,219** (`12,742` req) | 766 | 1,825 | 0 |
 
 ### Local `bsqlite` Multi-Core Check (Windows 11 x86-64, 8 raw TCP client processes, 512/req, `1,024,000` spans)
 
@@ -97,20 +122,33 @@ Measured locally on Windows 11 x86-64 with an earlier single-shard Python `http.
 
 > **Important fairness caveat:** In this initial local run, Crimson ran directly on Windows loopback (`127.0.0.1`), whereas VictoriaTraces, Jaeger, and OpenObserve ran inside Linux containers accessed via VM port forwarding. All three containers clustered around ~`22k–23k spans/s`, so throughput numbers reflect port-forwarding overhead as well as engine speed. Memory and binary/image size reflect each engine's own footprint. For unbiased native Linux comparisons, use the GitHub Actions workflow (`benchmark.yml`).
 
-## Core Pipeline Microbenchmarks (`blood bench`, `-O3`, CI Run `52557478534`)
+### Latest Comparison Image Sizes (CI Run `52569871845`, `ubuntu-latest`)
+
+Recorded from `docker images` during the manual `compare-engines` job (per-engine YAML endpoint configs pending before publishing cross-engine throughput scores from CI):
+
+| Image | Uncompressed Image Size |
+| --- | ---: |
+| `victoriametrics/victoria-traces:latest` | `45 MB` |
+| `victoriametrics/victoria-logs:latest` | `45.5 MB` |
+| `grafana/tempo:latest` | `173 MB` |
+| `jaegertracing/jaeger:latest` | `180 MB` |
+| `grafana/loki:latest` | `220 MB` |
+| `public.ecr.aws/zinclabs/openobserve:latest` | `752 MB` |
+
+## Core Pipeline Microbenchmarks (`blood bench`, `-O3`, CI Run `52569871845`)
 
 Median `ns/iter` measured directly on GitHub Actions CI runners (`blood 0.0.26`, `-O3`). Source: [src/pipeline_bench.blood](../src/pipeline_bench.blood).
 
 | Benchmark | Windows x86-64 | Linux x86-64 glibc | Linux x86-64 musl | Linux ARM64 |
 | --- | ---: | ---: | ---: | ---: |
-| `bench_trace_bloom_lookup` | **6.24 ns** (`3.5 MiB`) | **10.12 ns** (`2.2 MiB`) | **9.05 ns** (`2.2 MiB`) | **10.34 ns** (`1.7 MiB`) |
-| `bench_queue_roundtrip` | **14.35 ns** (`3.5 MiB`) | **19.73 ns** (`2.2 MiB`) | **17.92 ns** (`2.2 MiB`) | **17.36 ns** (`1.7 MiB`) |
-| `bench_redact_in_place` | **107.6 ns** (`3.5 MiB`) | **176.4 ns** (`2.2 MiB`) | **176.8 ns** (`2.2 MiB`) | **191.8 ns** (`1.7 MiB`) |
-| `bench_redact_otlp_json_16k` | **9,623.6 ns** (`3.5 MiB`) | **14,921 ns** (`2.2 MiB`) | **12,664 ns** (`2.2 MiB`) | **14,684 ns** (`1.7 MiB`) |
-| `bench_zstd_adaptive` | **314.6 ns** (`3.6 MiB`) | **575.8 ns** (`2.2 MiB`) | **512.5 ns** (`2.2 MiB`) | **569.5 ns** (`1.7 MiB`) |
-| `bench_zstd_otlp_16k` | **3,601.5 ns** (`3.9 MiB`) | **6,490.0 ns** (`2.5 MiB`) | **6,361.2 ns** (`2.5 MiB`) | **5,666.9 ns** (`2.0 MiB`) |
-| `bench_deflate_fast_adaptive` | **1,364.5 ns** (`3.6 MiB`) | **2,602.7 ns** (`2.2 MiB`) | **1,945.7 ns** (`2.2 MiB`) | **2,333.3 ns** (`1.7 MiB`) |
-| `bench_deflate_otlp_16k` | **4,271.4 ns** (`3.9 MiB`) | **6,991.3 ns** (`2.3 MiB`) | **7,373.6 ns** (`2.3 MiB`) | **6,546.9 ns** (`1.8 MiB`) |
+| `bench_trace_bloom_lookup` | **11.91 ns** (`3.5 MiB`) | **9.24 ns** (`2.2 MiB`) | **4.67 ns** (`2.2 MiB`) | **10.32 ns** (`1.7 MiB`) |
+| `bench_queue_roundtrip` | **23.40 ns** (`3.4 MiB`) | **18.16 ns** (`2.2 MiB`) | **12.16 ns** (`2.2 MiB`) | **17.34 ns** (`1.7 MiB`) |
+| `bench_redact_in_place` | **214.5 ns** (`3.5 MiB`) | **174.8 ns** (`2.2 MiB`) | **94.19 ns** (`2.2 MiB`) | **191.3 ns** (`1.7 MiB`) |
+| `bench_redact_otlp_json_16k` | **16,650 ns** (`3.5 MiB`) | **13,084 ns** (`2.2 MiB`) | **7,774.1 ns** (`2.2 MiB`) | **14,631 ns** (`1.7 MiB`) |
+| `bench_zstd_adaptive` | **608.5 ns** (`3.5 MiB`) | **547.7 ns** (`2.2 MiB`) | **304.1 ns** (`2.2 MiB`) | **571.7 ns** (`1.7 MiB`) |
+| `bench_zstd_otlp_16k` | **6,592.2 ns** (`3.9 MiB`) | **6,413.1 ns** (`2.5 MiB`) | **3,540.8 ns** (`2.5 MiB`) | **5,649.6 ns** (`2.0 MiB`) |
+| `bench_deflate_fast_adaptive` | **3,362.7 ns** (`3.5 MiB`) | **1,991.6 ns** (`2.2 MiB`) | **1,441.2 ns** (`2.2 MiB`) | **2,324.4 ns** (`1.7 MiB`) |
+| `bench_deflate_otlp_16k` | **7,112.9 ns** (`3.8 MiB`) | **7,447.7 ns** (`2.3 MiB`) | **3,998.4 ns** (`2.3 MiB`) | **6,591.5 ns** (`1.8 MiB`) |
 
 *(Values in parentheses are Peak RSS reported by `blood bench`.)*
 

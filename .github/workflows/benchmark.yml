@@ -59,18 +59,18 @@ jobs:
             sudo apt-get install -y lld
           fi
 
-      - name: Restore cached TursoDB staticlib (min size)
+      - name: Restore cached TursoDB staticlib (opt-level=3, lto=fat)
         id: turso-cache
         uses: actions/cache@v4
         with:
           path: turso/vendor/lib/${{ matrix.turso_lib }}
-          key: turso-${{ matrix.target }}-${{ env.TURSO_REV }}-optz-lto
+          key: turso-${{ matrix.target }}-${{ env.TURSO_REV }}-opt3-lto
 
-      - name: Build embedded TursoDB staticlib (min size)
+      - name: Build embedded TursoDB staticlib (opt-level=3, lto=fat)
         if: steps.turso-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: "z"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
           CARGO_PROFILE_RELEASE_LTO: "fat"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
           CARGO_PROFILE_RELEASE_DEBUG: "0"

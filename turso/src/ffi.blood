@@ -3,6 +3,11 @@ namespace crimson.db.turso
 pub const SQLITE_OK: i32 = 0
 pub const SQLITE_ROW: i32 = 100
 pub const SQLITE_DONE: i32 = 101
+pub const SQLITE_INTEGER: i32 = 1
+pub const SQLITE_FLOAT: i32 = 2
+pub const SQLITE_TEXT: i32 = 3
+pub const SQLITE_BLOB: i32 = 4
+pub const SQLITE_NULL: i32 = 5
 pub const SQLITE_STATIC: u64 = 0
 pub const SQLITE_TRANSIENT: u64 = 0xffffffffffffffff
 
@@ -25,7 +30,9 @@ pub extern service TursoC {
     fn sqlite3_step(stmt: u64) -> i32 = "sqlite3_step"
     fn sqlite3_reset(stmt: u64) -> i32 = "sqlite3_reset"
     fn sqlite3_finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn sqlite3_bind_null(stmt: u64, idx: i32) -> i32 = "sqlite3_bind_null"
     fn sqlite3_bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "sqlite3_bind_int64"
+    fn sqlite3_bind_double(stmt: u64, idx: i32, val: f64) -> i32 = "sqlite3_bind_double"
     fn sqlite3_bind_text(
         stmt: u64,
         idx: i32,
@@ -40,7 +47,10 @@ pub extern service TursoC {
         len: i32,
         destructor: u64,
     ) -> i32 = "sqlite3_bind_blob"
+    fn sqlite3_column_count(stmt: u64) -> i32 = "sqlite3_column_count"
+    fn sqlite3_column_type(stmt: u64, idx: i32) -> i32 = "sqlite3_column_type"
     fn sqlite3_column_int64(stmt: u64, idx: i32) -> i64 = "sqlite3_column_int64"
+    fn sqlite3_column_double(stmt: u64, idx: i32) -> f64 = "sqlite3_column_double"
     fn sqlite3_column_bytes(stmt: u64, idx: i32) -> i32 = "sqlite3_column_bytes"
     fn sqlite3_column_text(stmt: u64, idx: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text"
     fn sqlite3_column_blob(stmt: u64, idx: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_blob"
@@ -76,14 +86,14 @@ priv fn cstr_prepare(db: u64, sql: str) -> u64 needs { TursoC } fails { crimson.
 }
 
 priv fn read_ptr_bytes(ptr_opt: Option<std.ffi.Ptr<u8>>, len: i32) -> Vec<u8> needs { std.Unsafe } {
-    let out = Vec.new<u8>()
     if len <= 0 {
-        return out
+        return Vec.new<u8>()
     }
     let .Some(p) = ptr_opt else {
-        return out
+        return Vec.new<u8>()
     }
     let n = len.to_u64()
+    let out = Vec.with_capacity<u8>(n)
     for i in 0..n {
         out.push(p.read_at(i))
     }
@@ -105,6 +115,7 @@ priv fn read_column_blob_vec(stmt: u64, col: i32) -> Vec<u8> needs { TursoC, std
     read_ptr_bytes(p, len)
 }
 
+@inline
 priv fn signal_to_i64(sig: crimson.core.SignalKind) -> i64 {
     match sig {
         .Logs => 0
@@ -113,6 +124,7 @@ priv fn signal_to_i64(sig: crimson.core.SignalKind) -> i64 {
     }
 }
 
+@inline
 priv fn compression_to_i64(c: crimson.db.Compression) -> i64 {
     match c {
         .None => 0
@@ -121,8 +133,77 @@ priv fn compression_to_i64(c: crimson.db.Compression) -> i64 {
     }
 }
 
+@inline
+priv fn severity_to_i64(s: crimson.core.Severity) -> i64 {
+    match s {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Fatal => 5
+    }
+}
+
+@inline
 priv fn day_to_i64(d: crimson.core.DayKey) -> i64 {
     d.to_epoch_days()
+}
+
+priv fn bind_sql_params(stmt: u64, params: [crimson.db.SqlVal]) needs { TursoC } fails { crimson.core.Error } {
+    for i in 0..params.len() {
+        let idx = (i + 1).to_i32()
+        let rc = match params[i] {
+            .Null => TursoC.sqlite3_bind_null(stmt, idx)
+            .Int(n) => TursoC.sqlite3_bind_int64(stmt, idx, n)
+            .Float(x) => TursoC.sqlite3_bind_double(stmt, idx, x)
+            .Text(s) => {
+                let b: [u8] = s
+                TursoC.sqlite3_bind_text(stmt, idx, b, b.len().to_i32(), SQLITE_STATIC)
+            }
+            .Blob(b) => {
+                let bv = b.view_of()
+                TursoC.sqlite3_bind_blob(stmt, idx, bv, bv.len().to_i32(), SQLITE_STATIC)
+            }
+        }
+        if rc != SQLITE_OK {
+            fail crimson.core.Error.storage("TursoDB bind failed at param ${std.text.show(idx)} (rc=${std.text.show(rc)})")
+        }
+    }
+}
+
+priv fn keep_str(_s: str) {}
+priv fn keep_bytes(_b: Vec<u8>) {}
+
+priv fn encode_red_json(red: [crimson.db.ServiceRollup]) -> str {
+    if red.is_empty() {
+        return "[]"
+    }
+    let out = std.bytes.Bytes.with_capacity(red.len() * 96)
+    out.push_byte(91u8)
+    for i in 0..red.len() {
+        if i > 0 { out.push_byte(44u8) }
+        let r = red[i]
+        out.push_str("{\"service\":")
+        std.json.push_str_with(mut out, r.service, std.json.PutStrOptions {})
+        out.push_str(",\"env\":")
+        std.json.push_str_with(mut out, r.environment, std.json.PutStrOptions {})
+        out.push_str(",\"version\":")
+        std.json.push_str_with(mut out, r.version, std.json.PutStrOptions {})
+        out.push_str(",\"requests\":")
+        out.push_u64(r.counts.requests)
+        out.push_str(",\"errors\":")
+        out.push_u64(r.counts.errors)
+        out.push_str(",\"total_duration_ns\":")
+        out.push_u64(r.counts.total_duration_ns)
+        out.push_str(",\"max_duration_ns\":")
+        out.push_u64(r.counts.max_duration_ns)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    out.to_str() catch {
+        std.Malformed { .. } => "[]"
+    }
 }
 
 pub fn ffi_libversion() -> str needs { TursoC } {
@@ -177,6 +258,73 @@ pub fn ffi_exec(db: u64, sql: str) needs { TursoC } fails { crimson.core.Error }
     }
 }
 
+pub fn ffi_exec_params(db: u64, sql: str, params: [crimson.db.SqlVal]) -> i64 needs { TursoC } fails { crimson.core.Error } {
+    let stmt = cstr_prepare(db, sql)?
+    defer {
+        let _ = TursoC.sqlite3_finalize(stmt)
+    }
+    bind_sql_params(stmt, params)?
+    let rc = TursoC.sqlite3_step(stmt)
+    if rc != SQLITE_DONE && rc != SQLITE_ROW {
+        let code = TursoC.sqlite3_errcode(db)
+        fail crimson.core.Error.storage("TursoDB exec_params failed (rc=${std.text.show(rc)}, err=${std.text.show(code)})")
+    }
+    TursoC.sqlite3_changes64(db)
+}
+
+pub fn ffi_query_params(
+    db: u64,
+    sql: str,
+    params: [crimson.db.SqlVal],
+) -> crimson.db.SqlRows needs { TursoC, std.Unsafe } fails { crimson.core.Error } {
+    let stmt = cstr_prepare(db, sql)?
+    defer {
+        let _ = TursoC.sqlite3_finalize(stmt)
+    }
+    if !params.is_empty() {
+        bind_sql_params(stmt, params)?
+    }
+    let num_cols_i = TursoC.sqlite3_column_count(stmt)
+    let num_cols: u64 = if num_cols_i <= 0 { 0 } else { num_cols_i.to_u64() }
+    let cells = Vec.new<crimson.db.SqlVal>()
+    let num_rows: u64 = 0
+    loop {
+        let rc = TursoC.sqlite3_step(stmt)
+        if rc == SQLITE_DONE {
+            break
+        }
+        if rc != SQLITE_ROW {
+            let code = TursoC.sqlite3_errcode(db)
+            fail crimson.core.Error.storage("TursoDB query failed (rc=${std.text.show(rc)}, err=${std.text.show(code)})")
+        }
+        for c in 0..num_cols {
+            let ci = c.to_i32()
+            let t = TursoC.sqlite3_column_type(stmt, ci)
+            let v: crimson.db.SqlVal = match t {
+                SQLITE_INTEGER => .Int(TursoC.sqlite3_column_int64(stmt, ci))
+                SQLITE_FLOAT => .Float(TursoC.sqlite3_column_double(stmt, ci))
+                SQLITE_TEXT => .Text(read_column_text_str(stmt, ci)?)
+                SQLITE_BLOB => .Blob(read_column_blob_vec(stmt, ci))
+                _ => .Null
+            }
+            cells.push(move v)
+        }
+        num_rows += 1
+    }
+    if num_rows == 0 {
+        return crimson.db.SqlRows.empty()
+    }
+    crimson.db.SqlRows {
+        cells: move cells
+        num_cols: num_cols
+        num_rows: num_rows
+    }
+}
+
+pub fn ffi_query(db: u64, sql: str) -> crimson.db.SqlRows needs { TursoC, std.Unsafe } fails { crimson.core.Error } {
+    ffi_query_params(db, sql, [])?
+}
+
 pub fn ffi_apply_schema(db: u64) needs { TursoC } fails { crimson.core.Error } {
     let migrations = crimson.db.schema_migrations()
     for i in 0..migrations.len() {
@@ -213,9 +361,29 @@ pub fn ffi_query_scalar_u64(db: u64, sql: str) -> u64 needs { TursoC } fails { c
 }
 
 priv const INSERT_BATCH_SQL: str = "INSERT OR IGNORE INTO telemetry_batches (node_instance_id, batch_seq, day_key, signal, schema_version, compression, raw_len, payload, trace_filter) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+priv const INSERT_ROLLUP_SQL: str = "INSERT OR IGNORE INTO batch_rollups (node_instance_id, batch_seq, day_key, min_received_ns, max_received_ns, max_severity, max_span_duration_ns, red_json, latency_kll) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+priv const INSERT_TRACE_IDX_SQL: str = "INSERT OR IGNORE INTO trace_index (day_key, trace_id, node_instance_id, batch_seq) VALUES (?1, ?2, ?3, ?4)"
+priv const SELECT_TOKEN_SQL: str = "SELECT roaring_bitmap FROM token_index WHERE day_key = ?1 AND index_kind = 0 AND token = ?2"
+priv const UPSERT_TOKEN_SQL: str = "INSERT OR REPLACE INTO token_index (day_key, index_kind, token, roaring_bitmap) VALUES (?1, 0, ?2, ?3)"
 
 pub fn ffi_prepare_insert_batch(db: u64) -> u64 needs { TursoC } fails { crimson.core.Error } {
     cstr_prepare(db, INSERT_BATCH_SQL)?
+}
+
+pub fn ffi_prepare_insert_rollup(db: u64) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    cstr_prepare(db, INSERT_ROLLUP_SQL)?
+}
+
+pub fn ffi_prepare_insert_trace_idx(db: u64) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    cstr_prepare(db, INSERT_TRACE_IDX_SQL)?
+}
+
+pub fn ffi_prepare_select_token(db: u64) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    cstr_prepare(db, SELECT_TOKEN_SQL)?
+}
+
+pub fn ffi_prepare_upsert_token(db: u64) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    cstr_prepare(db, UPSERT_TOKEN_SQL)?
 }
 
 pub fn ffi_finalize_stmt(stmt: u64) needs { TursoC } {
@@ -269,6 +437,181 @@ pub fn ffi_write_batches_stmt(
         }
     }
     let _ = TursoC.sqlite3_reset(stmt)
+    ffi_exec(db, "COMMIT")?
+    crimson.db.WriteOutcome { inserted: inserted, deduplicated: deduplicated }
+}
+
+/// High-throughput atomic write transaction (`STR-03`) using cached `sqlite3_prepare_v2`
+/// statements and `SQLITE_STATIC` zero-copy binds for batches, rollups, `trace_index`,
+/// and grouped Roaring64 `token_index`.
+pub fn ffi_write_batches_atomic(
+    db: u64,
+    batch_stmt: u64,
+    rollup_stmt: u64,
+    trace_stmt: u64,
+    sel_tok_stmt: u64,
+    ups_tok_stmt: u64,
+    batches: [crimson.db.TelemetryBatch],
+    indices: [crimson.db.BatchIndexEntry],
+) -> crimson.db.WriteOutcome needs { TursoC, std.Unsafe } fails { crimson.core.Error } {
+    if batches.is_empty() && indices.is_empty() {
+        return crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
+    }
+    ffi_exec(db, "BEGIN")?
+    errdefer {
+        let _ = TursoC.sqlite3_reset(batch_stmt)
+        let _ = TursoC.sqlite3_reset(rollup_stmt)
+        let _ = TursoC.sqlite3_reset(trace_stmt)
+        let _ = TursoC.sqlite3_reset(sel_tok_stmt)
+        let _ = TursoC.sqlite3_reset(ups_tok_stmt)
+        let _ = try ffi_exec(db, "ROLLBACK")
+    }
+    let inserted: u64 = 0
+    let deduplicated: u64 = 0
+    for i in 0..batches.len() {
+        let b = batches[i]
+        let node_bytes: [u8] = b.id.node_instance_id
+        let seq_i64 = b.id.batch_seq.value.to_i64()
+        let day_i64 = day_to_i64(b.day)
+        let payload_view = b.payload.view_of()
+        let filter_view = b.trace_filter_bytes.view_of()
+        let _ = TursoC.sqlite3_reset(batch_stmt)
+        let r1 = TursoC.sqlite3_bind_text(batch_stmt, 1, node_bytes, node_bytes.len().to_i32(), SQLITE_STATIC)
+        let r2 = TursoC.sqlite3_bind_int64(batch_stmt, 2, seq_i64)
+        let r3 = TursoC.sqlite3_bind_int64(batch_stmt, 3, day_i64)
+        let r4 = TursoC.sqlite3_bind_int64(batch_stmt, 4, signal_to_i64(b.signal))
+        let r5 = TursoC.sqlite3_bind_int64(batch_stmt, 5, b.schema_version.to_i64())
+        let r6 = TursoC.sqlite3_bind_int64(batch_stmt, 6, compression_to_i64(b.compression))
+        let r7 = TursoC.sqlite3_bind_int64(batch_stmt, 7, b.raw_len.to_i64())
+        let r8 = TursoC.sqlite3_bind_blob(batch_stmt, 8, payload_view, payload_view.len().to_i32(), SQLITE_STATIC)
+        let r9 = TursoC.sqlite3_bind_blob(batch_stmt, 9, filter_view, filter_view.len().to_i32(), SQLITE_STATIC)
+        if r1 != SQLITE_OK || r2 != SQLITE_OK || r3 != SQLITE_OK || r4 != SQLITE_OK || r5 != SQLITE_OK || r6 != SQLITE_OK || r7 != SQLITE_OK || r8 != SQLITE_OK || r9 != SQLITE_OK {
+            fail crimson.core.Error.storage("TursoDB bind failed during atomic batch insert")
+        }
+        let step_rc = TursoC.sqlite3_step(batch_stmt)
+        if step_rc != SQLITE_DONE {
+            let code = TursoC.sqlite3_errcode(db)
+            fail crimson.core.Error.storage("TursoDB batch insert failed (rc=${std.text.show(step_rc)}, err=${std.text.show(code)})")
+        }
+        let ch = TursoC.sqlite3_changes64(db)
+        if ch > 0 {
+            inserted += 1
+        } else {
+            deduplicated += 1
+        }
+
+        let red_json = encode_red_json(b.rollup.red.view_of())
+        let red_bytes: [u8] = red_json
+        let kll_view = b.rollup.latency_kll_bytes.view_of()
+        let _ = TursoC.sqlite3_reset(rollup_stmt)
+        let q1 = TursoC.sqlite3_bind_text(rollup_stmt, 1, node_bytes, node_bytes.len().to_i32(), SQLITE_STATIC)
+        let q2 = TursoC.sqlite3_bind_int64(rollup_stmt, 2, seq_i64)
+        let q3 = TursoC.sqlite3_bind_int64(rollup_stmt, 3, day_i64)
+        let q4 = TursoC.sqlite3_bind_int64(rollup_stmt, 4, b.rollup.min_received_ns.raw.to_i64())
+        let q5 = TursoC.sqlite3_bind_int64(rollup_stmt, 5, b.rollup.max_received_ns.raw.to_i64())
+        let q6 = TursoC.sqlite3_bind_int64(rollup_stmt, 6, severity_to_i64(b.rollup.max_severity))
+        let q7 = TursoC.sqlite3_bind_int64(rollup_stmt, 7, b.rollup.max_span_duration_ns.to_i64())
+        let q8 = TursoC.sqlite3_bind_text(rollup_stmt, 8, red_bytes, red_bytes.len().to_i32(), SQLITE_TRANSIENT)
+        let q9 = TursoC.sqlite3_bind_blob(rollup_stmt, 9, kll_view, kll_view.len().to_i32(), SQLITE_STATIC)
+        if q1 != SQLITE_OK || q2 != SQLITE_OK || q3 != SQLITE_OK || q4 != SQLITE_OK || q5 != SQLITE_OK || q6 != SQLITE_OK || q7 != SQLITE_OK || q8 != SQLITE_OK || q9 != SQLITE_OK {
+            keep_str(red_json)
+            fail crimson.core.Error.storage("TursoDB bind failed during rollup insert")
+        }
+        let rstep = TursoC.sqlite3_step(rollup_stmt)
+        let _ = TursoC.sqlite3_reset(rollup_stmt)
+        keep_str(red_json)
+        if rstep != SQLITE_DONE {
+            let code = TursoC.sqlite3_errcode(db)
+            fail crimson.core.Error.storage("TursoDB rollup insert failed (rc=${std.text.show(rstep)}, err=${std.text.show(code)})")
+        }
+    }
+
+    // Persist trace_index and grouped Roaring64 token_index inside the same transaction.
+    let token_posts = Map.new<str, (i64, crimson.db.PostingBitmap)>()
+    for idx_i in 0..indices.len() {
+        let entry = indices[idx_i]
+        let dk = entry.day.to_epoch_days()
+        let seq_i64 = entry.batch_seq.to_i64()
+        let node_bytes: [u8] = entry.node_instance_id
+        for j in 0..entry.trace_ids.len() {
+            let tid_bytes = entry.trace_ids[j].to_bytes()
+            let tv = tid_bytes.view_of()
+            let _ = TursoC.sqlite3_reset(trace_stmt)
+            let t1 = TursoC.sqlite3_bind_int64(trace_stmt, 1, dk)
+            let t2 = TursoC.sqlite3_bind_blob(trace_stmt, 2, tv, tv.len().to_i32(), SQLITE_TRANSIENT)
+            let t3 = TursoC.sqlite3_bind_text(trace_stmt, 3, node_bytes, node_bytes.len().to_i32(), SQLITE_STATIC)
+            let t4 = TursoC.sqlite3_bind_int64(trace_stmt, 4, seq_i64)
+            if t1 != SQLITE_OK || t2 != SQLITE_OK || t3 != SQLITE_OK || t4 != SQLITE_OK {
+                keep_bytes(tid_bytes)
+                fail crimson.core.Error.storage("TursoDB bind failed during trace_index insert")
+            }
+            let ts = TursoC.sqlite3_step(trace_stmt)
+            let _ = TursoC.sqlite3_reset(trace_stmt)
+            keep_bytes(tid_bytes)
+            if ts != SQLITE_DONE {
+                let code = TursoC.sqlite3_errcode(db)
+                fail crimson.core.Error.storage("TursoDB trace_index insert failed (rc=${std.text.show(ts)}, err=${std.text.show(code)})")
+            }
+        }
+        for ti in 0..entry.tokens.len() {
+            let tok = entry.tokens[ti]
+            let key = "${std.text.show(dk)}:${tok}"
+            match token_posts.get_view(key) {
+                .Some(existing) => {
+                    let bm = existing.1.clone()
+                    bm.insert(entry.batch_seq)
+                    token_posts.insert(key, (dk, bm))
+                }
+                .None => {
+                    let bm = crimson.db.PostingBitmap.new()
+                    bm.insert(entry.batch_seq)
+                    token_posts.insert(key, (dk, bm))
+                }
+            }
+        }
+    }
+    if !token_posts.is_empty() {
+        let keys = token_posts.keys_view()
+        for ki in 0..keys.len() {
+            let k = keys[ki]
+            let .Some(colon) = (try k.find(":")).ok() else { continue }
+            let tok = k[(colon + 1)..k.len()]
+            let .Some(pair) = token_posts.get_cloned(k) else { continue }
+            let dk = pair.0
+            let bm = pair.1
+            let tok_bytes: [u8] = tok
+            let _ = TursoC.sqlite3_reset(sel_tok_stmt)
+            let _ = TursoC.sqlite3_bind_int64(sel_tok_stmt, 1, dk)
+            let _ = TursoC.sqlite3_bind_text(sel_tok_stmt, 2, tok_bytes, tok_bytes.len().to_i32(), SQLITE_TRANSIENT)
+            if TursoC.sqlite3_step(sel_tok_stmt) == SQLITE_ROW {
+                let existing_blob = read_column_blob_vec(sel_tok_stmt, 0)
+                if (try crimson.db.PostingBitmap.decode(existing_blob.view_of())) is .Ok(ebm) {
+                    bm = crimson.db.PostingBitmap.union_with(bm, ebm)
+                }
+            }
+            let _ = TursoC.sqlite3_reset(sel_tok_stmt)
+
+            let encoded = bm.encode()
+            let ev = encoded.view_of()
+            let _ = TursoC.sqlite3_reset(ups_tok_stmt)
+            let u1 = TursoC.sqlite3_bind_int64(ups_tok_stmt, 1, dk)
+            let u2 = TursoC.sqlite3_bind_text(ups_tok_stmt, 2, tok_bytes, tok_bytes.len().to_i32(), SQLITE_TRANSIENT)
+            let u3 = TursoC.sqlite3_bind_blob(ups_tok_stmt, 3, ev, ev.len().to_i32(), SQLITE_TRANSIENT)
+            if u1 != SQLITE_OK || u2 != SQLITE_OK || u3 != SQLITE_OK {
+                keep_bytes(encoded)
+                fail crimson.core.Error.storage("TursoDB bind failed during token_index upsert")
+            }
+            let us = TursoC.sqlite3_step(ups_tok_stmt)
+            let _ = TursoC.sqlite3_reset(ups_tok_stmt)
+            keep_bytes(encoded)
+            if us != SQLITE_DONE {
+                let code = TursoC.sqlite3_errcode(db)
+                fail crimson.core.Error.storage("TursoDB token_index upsert failed (rc=${std.text.show(us)}, err=${std.text.show(code)})")
+            }
+        }
+    }
+
+    let _ = TursoC.sqlite3_reset(batch_stmt)
     ffi_exec(db, "COMMIT")?
     crimson.db.WriteOutcome { inserted: inserted, deduplicated: deduplicated }
 }

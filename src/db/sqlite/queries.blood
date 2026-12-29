@@ -69,16 +69,6 @@ pub struct StoredPartition {
     pub total_bytes: u64
 }
 
-/// Secondary-index metadata (`trace_index` + inverted Roaring64 `token_index`) committed
-/// atomically in the same SQLite transaction as `telemetry_batches` and `batch_rollups`.
-pub struct BatchIndexEntry {
-    pub day: crimson.core.DayKey
-    pub node_instance_id: str
-    pub batch_seq: u64
-    pub trace_ids: Vec<crimson.core.TraceId>
-    pub tokens: Vec<str>
-}
-
 @inline
 priv fn i64_to_signal(v: i64) -> crimson.core.SignalKind {
     match v {
@@ -98,10 +88,10 @@ priv fn i64_to_compression(v: i64) -> crimson.db.Compression {
 }
 
 @inline
-priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+priv fn cell_str(rows: crimson.db.SqlRows, row: u64, col: u64) -> str {
     match rows.cell(row, col) {
         .Some(c) => match c.as_str() {
-            .Some(s) => s.clone()
+            .Some(s) => s.to_owned()
             .None => ""
         }
         .None => ""
@@ -109,7 +99,7 @@ priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
 }
 
 @inline
-priv fn cell_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+priv fn cell_u64(rows: crimson.db.SqlRows, row: u64, col: u64) -> u64 {
     match rows.cell(row, col) {
         .Some(c) => match c.as_i64() {
             .Some(v) => if v < 0 { 0 } else { v.to_u64() }
@@ -122,12 +112,11 @@ priv fn cell_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 {
 /// Lists all distinct UTC daily partitions ordered ascending by `day_key`.
 pub fn SqliteDriver.list_partitions(
     mut d: SqliteDriver,
-) -> Vec<StoredPartition> needs { std.sys.Fs } fails { crimson.core.Error } {
-    let rows = d.db.query(
+) -> Vec<StoredPartition> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let rows = crimson.db.DbBackend.query(
+        d.handle,
         "SELECT day_key, COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM telemetry_batches GROUP BY day_key ORDER BY day_key ASC",
-    ) catch {
-        e => fail bsqlite_err("bsqlite list_partitions failed", e)
-    }
+    )?
     let out = Vec.new<StoredPartition>()
     for i in 0..rows.len() {
         let dk = match rows.cell(i, 0) {
@@ -151,7 +140,7 @@ pub fn SqliteDriver.exec_retention(
     mut d: SqliteDriver,
     today: crimson.core.DayKey,
     retention_days: u32,
-) -> crimson.db.RetentionSummary needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> crimson.db.RetentionSummary needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     if retention_days == 0 {
         return crimson.db.RetentionSummary {
             deleted_partitions: 0
@@ -190,24 +179,24 @@ pub fn SqliteDriver.exec_retention(
     }
     let deleted_batches: u64 = 0
     let deleted_bytes: u64 = 0
+    crimson.db.DbBackend.exec(d.handle, "BEGIN")?
     let res = try {
-        d.db.transaction { mut tx =>
-            for i in 0..parts.len() {
-                let name = parts[i].day.format_iso()
-                if plan.delete.contains(name) {
-                    let dk = parts[i].day.to_epoch_days()
-                    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(dk)]
-                    let ch = tx.exec_params("DELETE FROM telemetry_batches WHERE day_key = ?1", params.view_of())?
-                    let _ = tx.exec_params("DELETE FROM batch_rollups WHERE day_key = ?1", params.view_of())?
-                    let _ = tx.exec_params("DELETE FROM trace_index WHERE day_key = ?1", params.view_of())?
-                    let _ = tx.exec_params("DELETE FROM token_index WHERE day_key = ?1", params.view_of())?
-                    if ch > 0 {
-                        deleted_batches += ch.to_u64()
-                    }
-                    deleted_bytes += parts[i].total_bytes
+        for i in 0..parts.len() {
+            let name = parts[i].day.format_iso()
+            if plan.delete.contains(name) {
+                let dk = parts[i].day.to_epoch_days()
+                let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.Int(dk)]
+                let ch = crimson.db.DbBackend.exec_params(d.handle, "DELETE FROM telemetry_batches WHERE day_key = ?1", params.view_of())?
+                let _ = crimson.db.DbBackend.exec_params(d.handle, "DELETE FROM batch_rollups WHERE day_key = ?1", params.view_of())?
+                let _ = crimson.db.DbBackend.exec_params(d.handle, "DELETE FROM trace_index WHERE day_key = ?1", params.view_of())?
+                let _ = crimson.db.DbBackend.exec_params(d.handle, "DELETE FROM token_index WHERE day_key = ?1", params.view_of())?
+                if ch > 0 {
+                    deleted_batches += ch.to_u64()
                 }
+                deleted_bytes += parts[i].total_bytes
             }
-        }?
+        }
+        crimson.db.DbBackend.exec(d.handle, "COMMIT")?
     }
     match res {
         .Ok(()) => crimson.db.RetentionSummary {
@@ -216,12 +205,17 @@ pub fn SqliteDriver.exec_retention(
             deleted_bytes: deleted_bytes
             kept_partitions: plan.keep.len()
         }
-        .Err(e) => fail bsqlite_err("bsqlite exec_retention failed", e)
+        .Err(e) => {
+            if (try crimson.db.DbBackend.exec(d.handle, "ROLLBACK")).is_err() {
+                fail e
+            }
+            fail e
+        }
     }
 }
 
 priv fn decode_batch_rows(
-    rows: bsqlite.RowSet,
+    rows: crimson.db.SqlRows,
     text_filter: str,
     eff_limit: u64,
 ) -> Vec<StoredBatch> {
@@ -285,19 +279,18 @@ pub fn SqliteDriver.query_token_candidates(
     mut d: SqliteDriver,
     token: str,
     max_candidates: u64,
-) -> Vec<u64> needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> Vec<u64> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let tok = std.text.ascii_lower_str(token.trim())
     if tok.is_empty() {
         return []
     }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(tok)]
-    let rows = d.db.query_params(
+    let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.text(tok)]
+    let rows = crimson.db.DbBackend.query_params(
+        d.handle,
         "SELECT roaring_bitmap FROM token_index WHERE index_kind = 0 AND token = ?1 ORDER BY day_key DESC LIMIT 32",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite query_token_candidates failed", e)
-    }
-    if rows.is_empty() {
+    )?
+    if rows.len() == 0 {
         return []
     }
     let merged = crimson.db.PostingBitmap.new()
@@ -328,7 +321,7 @@ pub fn SqliteDriver.query_batches(
     signal_filter: Option<crimson.core.SignalKind>,
     text_filter: str,
     limit: u64,
-) -> Vec<StoredBatch> needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> Vec<StoredBatch> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_limit = if limit == 0 { 50u64 } else { std.num.min(limit, 500u64) }
     if !text_filter.is_empty() {
         if crimson.server.normalize_single_token(text_filter) is .Some(tok) {
@@ -336,22 +329,22 @@ pub fn SqliteDriver.query_batches(
                 if !seqs.is_empty() {
                     let sql_buf = std.bytes.Bytes.with_capacity(256)
                     sql_buf.push_str("SELECT node_instance_id, batch_seq, day_key, signal, compression, raw_len, payload FROM telemetry_batches WHERE batch_seq IN (")
-                    let params = Vec.with_capacity<bsqlite.OwnedVal>(seqs.len() + 1)
+                    let params = Vec.with_capacity<crimson.db.SqlVal>(seqs.len() + 1)
                     for j in 0..seqs.len() {
                         if j > 0 { sql_buf.push_byte(44u8) }
                         sql_buf.push_byte(63u8)
                         sql_buf.push_u64(j + 1)
-                        params.push(bsqlite.OwnedVal.Int(seqs[j].to_i64()))
+                        params.push(crimson.db.SqlVal.Int(seqs[j].to_i64()))
                     }
                     sql_buf.push_byte(41u8)
                     if signal_filter is .Some(sig) {
                         sql_buf.push_str(" AND signal = ?")
                         sql_buf.push_u64(seqs.len() + 1)
-                        params.push(bsqlite.OwnedVal.Int(signal_to_i64(sig)))
+                        params.push(crimson.db.SqlVal.Int(signal_to_i64(sig)))
                     }
                     sql_buf.push_str(" ORDER BY batch_seq DESC")
                     if (try sql_buf.to_str()) is .Ok(qsql) {
-                        if (try d.db.query_params(qsql, params.view_of())) is .Ok(crows) {
+                        if (try crimson.db.DbBackend.query_params(d.handle, qsql, params.view_of())) is .Ok(crows) {
                             let hit = decode_batch_rows(crows, "", eff_limit)
                             if !hit.is_empty() {
                                 return hit
@@ -365,25 +358,23 @@ pub fn SqliteDriver.query_batches(
     let scan_limit = if text_filter.is_empty() { eff_limit } else { std.num.min(eff_limit * 8, 2000u64) }
     let rows = match signal_filter {
         .Some(sig) => {
-            let params: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.Int(signal_to_i64(sig))
-                bsqlite.OwnedVal.Int(scan_limit.to_i64())
+            let params: Vec<crimson.db.SqlVal> = [
+                crimson.db.SqlVal.Int(signal_to_i64(sig))
+                crimson.db.SqlVal.Int(scan_limit.to_i64())
             ]
-            d.db.query_params(
+            crimson.db.DbBackend.query_params(
+                d.handle,
                 "SELECT node_instance_id, batch_seq, day_key, signal, compression, raw_len, payload FROM telemetry_batches WHERE signal = ?1 ORDER BY batch_seq DESC LIMIT ?2",
                 params.view_of(),
-            ) catch {
-                e => fail bsqlite_err("bsqlite query_batches failed", e)
-            }
+            )?
         }
         .None => {
-            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(scan_limit.to_i64())]
-            d.db.query_params(
+            let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.Int(scan_limit.to_i64())]
+            crimson.db.DbBackend.query_params(
+                d.handle,
                 "SELECT node_instance_id, batch_seq, day_key, signal, compression, raw_len, payload FROM telemetry_batches ORDER BY batch_seq DESC LIMIT ?1",
                 params.view_of(),
-            ) catch {
-                e => fail bsqlite_err("bsqlite query_batches failed", e)
-            }
+            )?
         }
     }
     decode_batch_rows(rows, text_filter, eff_limit)
@@ -393,15 +384,14 @@ pub fn SqliteDriver.query_batches(
 pub fn SqliteDriver.query_rollups(
     mut d: SqliteDriver,
     limit: u64,
-) -> Vec<StoredRollup> needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> Vec<StoredRollup> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_limit = if limit == 0 { 500u64 } else { std.num.min(limit, 5000u64) }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(eff_limit.to_i64())]
-    let rows = d.db.query_params(
+    let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.Int(eff_limit.to_i64())]
+    let rows = crimson.db.DbBackend.query_params(
+        d.handle,
         "SELECT node_instance_id, batch_seq, day_key, min_received_ns, max_received_ns, max_severity, max_span_duration_ns, red_json FROM batch_rollups ORDER BY batch_seq DESC LIMIT ?1",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite query_rollups failed", e)
-    }
+    )?
     let out = Vec.new<StoredRollup>()
     for i in 0..rows.len() {
         let dk = match rows.cell(i, 2) {
@@ -426,32 +416,30 @@ pub fn SqliteDriver.query_rollups(
 pub fn SqliteDriver.upsert_uptime_state(
     mut d: SqliteDriver,
     u: StoredUptime,
-) needs { std.sys.Fs } fails { crimson.core.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(u.check_id)
-        bsqlite.OwnedVal.text(u.state)
-        bsqlite.OwnedVal.Int(u.last_ts_ms.to_i64())
-        bsqlite.OwnedVal.Int(u.consecutive_failures.to_i64())
-        bsqlite.OwnedVal.Int(u.consecutive_successes.to_i64())
-        bsqlite.OwnedVal.Int(if u.open_incident { 1 } else { 0 })
+) needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.text(u.check_id)
+        crimson.db.SqlVal.text(u.state)
+        crimson.db.SqlVal.Int(u.last_ts_ms.to_i64())
+        crimson.db.SqlVal.Int(u.consecutive_failures.to_i64())
+        crimson.db.SqlVal.Int(u.consecutive_successes.to_i64())
+        crimson.db.SqlVal.Int(if u.open_incident { 1 } else { 0 })
     ]
-    let _ = d.db.exec_params(
+    let _ = crimson.db.DbBackend.exec_params(
+        d.handle,
         "INSERT OR REPLACE INTO uptime_state (check_id, state, last_ts_ms, consecutive_failures, consecutive_successes, open_incident) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite upsert_uptime_state failed", e)
-    }
+    )?
 }
 
 /// Queries all persisted `uptime_state` rows.
 pub fn SqliteDriver.query_uptime(
     mut d: SqliteDriver,
-) -> Vec<StoredUptime> needs { std.sys.Fs } fails { crimson.core.Error } {
-    let rows = d.db.query(
+) -> Vec<StoredUptime> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let rows = crimson.db.DbBackend.query(
+        d.handle,
         "SELECT check_id, state, last_ts_ms, consecutive_failures, consecutive_successes, open_incident FROM uptime_state ORDER BY check_id ASC",
-    ) catch {
-        e => fail bsqlite_err("bsqlite query_uptime failed", e)
-    }
+    )?
     let out = Vec.new<StoredUptime>()
     for i in 0..rows.len() {
         out.push(StoredUptime {
@@ -473,62 +461,59 @@ pub fn SqliteDriver.record_uptime_hourly(
     hour_epoch: u64,
     ok: bool,
     latency_ms: u64,
-) needs { std.sys.Fs } fails { crimson.core.Error } {
+) needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let ok_i: i64 = if ok { 1 } else { 0 }
     let fail_i: i64 = if ok { 0 } else { 1 }
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(check_id)
-        bsqlite.OwnedVal.Int(hour_epoch.to_i64())
-        bsqlite.OwnedVal.Int(ok_i)
-        bsqlite.OwnedVal.Int(fail_i)
-        bsqlite.OwnedVal.Int(latency_ms.to_i64())
+    let params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.text(check_id)
+        crimson.db.SqlVal.Int(hour_epoch.to_i64())
+        crimson.db.SqlVal.Int(ok_i)
+        crimson.db.SqlVal.Int(fail_i)
+        crimson.db.SqlVal.Int(latency_ms.to_i64())
     ]
-    let _ = d.db.exec_params(
+    let _ = crimson.db.DbBackend.exec_params(
+        d.handle,
         "INSERT INTO uptime_hourly (check_id, hour_epoch, ok_count, fail_count, total_latency_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(check_id, hour_epoch) DO UPDATE SET ok_count = ok_count + ?3, fail_count = fail_count + ?4, total_latency_ms = total_latency_ms + ?5",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite record_uptime_hourly failed", e)
-    }
+    )?
 }
 
 /// Persists or updates an incident row in `incidents`.
 pub fn SqliteDriver.upsert_incident(
     mut d: SqliteDriver,
     inc: StoredIncident,
-) needs { std.sys.Fs } fails { crimson.core.Error } {
-    let rec_val = match inc.recovered_at_ms {
-        .Some(v) => bsqlite.OwnedVal.Int(v.to_i64())
-        .None => bsqlite.OwnedVal.Null
+) needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let rec_val: crimson.db.SqlVal = match inc.recovered_at_ms {
+        .Some(v) => .Int(v.to_i64())
+        .None => .Null
     }
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(inc.id)
-        bsqlite.OwnedVal.text(inc.source_kind)
-        bsqlite.OwnedVal.text(inc.source_id)
-        bsqlite.OwnedVal.Int(inc.opened_at_ms.to_i64())
+    let params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.text(inc.id)
+        crimson.db.SqlVal.text(inc.source_kind)
+        crimson.db.SqlVal.text(inc.source_id)
+        crimson.db.SqlVal.Int(inc.opened_at_ms.to_i64())
         rec_val
-        bsqlite.OwnedVal.text(inc.summary)
+        crimson.db.SqlVal.text(inc.summary)
     ]
-    let _ = d.db.exec_params(
+    let _ = crimson.db.DbBackend.exec_params(
+        d.handle,
         "INSERT OR REPLACE INTO incidents (id, source_kind, source_id, opened_at_ms, recovered_at_ms, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite upsert_incident failed", e)
-    }
+    )?
 }
 
 /// Queries recent `incidents` ordered newest-first.
 pub fn SqliteDriver.query_incidents(
     mut d: SqliteDriver,
     limit: u64,
-) -> Vec<StoredIncident> needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> Vec<StoredIncident> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_limit = if limit == 0 { 50u64 } else { std.num.min(limit, 500u64) }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(eff_limit.to_i64())]
-    let rows = d.db.query_params(
+    let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.Int(eff_limit.to_i64())]
+    let rows = crimson.db.DbBackend.query_params(
+        d.handle,
         "SELECT id, source_kind, source_id, opened_at_ms, recovered_at_ms, summary FROM incidents ORDER BY opened_at_ms DESC LIMIT ?1",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite query_incidents failed", e)
-    }
+    )?
     let out = Vec.new<StoredIncident>()
     for i in 0..rows.len() {
         let rec: Option<u64> = match rows.cell(i, 4) {
@@ -554,15 +539,14 @@ pub fn SqliteDriver.query_incidents(
 pub fn SqliteDriver.query_errors(
     mut d: SqliteDriver,
     limit: u64,
-) -> Vec<StoredErrorGroup> needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> Vec<StoredErrorGroup> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_limit = if limit == 0 { 50u64 } else { std.num.min(limit, 500u64) }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(eff_limit.to_i64())]
-    let rows = d.db.query_params(
+    let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.Int(eff_limit.to_i64())]
+    let rows = crimson.db.DbBackend.query_params(
+        d.handle,
         "SELECT fingerprint, service, state, first_seen_ns, last_seen_ns, event_count FROM error_groups ORDER BY last_seen_ns DESC LIMIT ?1",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite query_errors failed", e)
-    }
+    )?
     let out = Vec.new<StoredErrorGroup>()
     for i in 0..rows.len() {
         out.push(StoredErrorGroup {
@@ -581,20 +565,19 @@ pub fn SqliteDriver.query_errors(
 pub fn SqliteDriver.upsert_alert_state(
     mut d: SqliteDriver,
     st: StoredAlertState,
-) needs { std.sys.Fs } fails { crimson.core.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(st.rule_id)
-        bsqlite.OwnedVal.text(st.state)
-        bsqlite.OwnedVal.Int(st.last_eval_ms.to_i64())
-        bsqlite.OwnedVal.Int(st.last_notified_ms.to_i64())
-        bsqlite.OwnedVal.text(st.pending_outbox_json)
+) needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.text(st.rule_id)
+        crimson.db.SqlVal.text(st.state)
+        crimson.db.SqlVal.Int(st.last_eval_ms.to_i64())
+        crimson.db.SqlVal.Int(st.last_notified_ms.to_i64())
+        crimson.db.SqlVal.text(st.pending_outbox_json)
     ]
-    let _ = d.db.exec_params(
+    let _ = crimson.db.DbBackend.exec_params(
+        d.handle,
         "INSERT OR REPLACE INTO alert_state (rule_id, state, last_eval_ms, last_notified_ms, pending_outbox_json) VALUES (?1, ?2, ?3, ?4, ?5)",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite upsert_alert_state failed", e)
-    }
+    )?
 }
 
 /// Executes a strictly read-only SQL query (`SELECT` / `WITH` / `PRAGMA` / `EXPLAIN`)
@@ -603,7 +586,7 @@ pub fn SqliteDriver.run_readonly_sql_json(
     mut d: SqliteDriver,
     sql: str,
     max_rows: u64,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let trimmed = sql.trim()
     let lower = std.text.ascii_lower_str(trimmed)
     let is_ro = lower.starts_with("select ")
@@ -616,9 +599,7 @@ pub fn SqliteDriver.run_readonly_sql_json(
     if lower.contains(";") {
         fail crimson.core.Error.invalid_input("multiple SQL statements are not allowed in query command")
     }
-    let rows = d.db.query(trimmed) catch {
-        e => fail bsqlite_err("bsqlite query failed", e)
-    }
+    let rows = crimson.db.DbBackend.query(d.handle, trimmed)?
     let cap = if max_rows == 0 { 200u64 } else { std.num.min(max_rows, 1000u64) }
     let count = std.num.min(rows.len(), cap)
     let out = std.bytes.Bytes.with_capacity(256)
@@ -626,12 +607,11 @@ pub fn SqliteDriver.run_readonly_sql_json(
     for i in 0..count {
         if i > 0 { out.push_byte(44u8) }
         out.push_byte(91u8)
-        let col: u64 = 0
-        loop {
+        for col in 0..rows.num_cols {
+            if col > 0 { out.push_byte(44u8) }
             match rows.cell(i, col) {
-                .None => break
+                .None => out.push_str("null")
                 .Some(cell) => {
-                    if col > 0 { out.push_byte(44u8) }
                     if cell.is_null() {
                         out.push_str("null")
                     } else if cell.as_i64() is .Some(iv) {
@@ -639,7 +619,7 @@ pub fn SqliteDriver.run_readonly_sql_json(
                     } else if cell.as_f64() is .Some(fv) {
                         out.push_str(std.text.show(fv))
                     } else if cell.as_str() is .Some(sv) {
-                        std.json.push_str_with(mut out, sv, std.json.PutStrOptions {})
+                        std.json.push_str_with(mut out, sv.to_owned(), std.json.PutStrOptions {})
                     } else if cell.as_blob() is .Some(bv) {
                         out.push_str("\"<blob:")
                         out.push_u64(bv.len())
@@ -647,7 +627,6 @@ pub fn SqliteDriver.run_readonly_sql_json(
                     } else {
                         out.push_str("null")
                     }
-                    col += 1
                 }
             }
         }
@@ -663,38 +642,36 @@ pub fn SqliteDriver.run_readonly_sql_json(
     }
 }
 
-/// Inserts a `trace_index` mapping inside `bsqlite` for fast trace lookup.
+/// Inserts a `trace_index` mapping for fast trace lookup.
 pub fn SqliteDriver.index_trace_batch(
     mut d: SqliteDriver,
     day: crimson.core.DayKey,
     trace_id_hex: str,
     node_instance_id: str,
     batch_seq: u64,
-) needs { std.sys.Fs } fails { crimson.core.Error } {
+) needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let tid = crimson.core.TraceId.from_hex(trace_id_hex)?
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.Int(day.to_epoch_days())
-        bsqlite.OwnedVal.Blob(tid.to_bytes())
-        bsqlite.OwnedVal.text(node_instance_id)
-        bsqlite.OwnedVal.Int(batch_seq.to_i64())
+    let params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.Int(day.to_epoch_days())
+        crimson.db.SqlVal.Blob(tid.to_bytes())
+        crimson.db.SqlVal.text(node_instance_id)
+        crimson.db.SqlVal.Int(batch_seq.to_i64())
     ]
-    let _ = d.db.exec_params(
+    let _ = crimson.db.DbBackend.exec_params(
+        d.handle,
         "INSERT OR IGNORE INTO trace_index (day_key, trace_id, node_instance_id, batch_seq) VALUES (?1, ?2, ?3, ?4)",
         params.view_of(),
-    ) catch {
-        e => fail bsqlite_err("bsqlite index_trace_batch failed", e)
-    }
+    )?
 }
 
-/// Inserts multiple extracted 16-byte `TraceId`s into `trace_index` using chunked
-/// multi-row `INSERT OR IGNORE` inside a single SQLite transaction.
+/// Inserts multiple extracted 16-byte `TraceId`s into `trace_index` inside a single transaction.
 pub fn SqliteDriver.index_trace_ids(
     mut d: SqliteDriver,
     day: crimson.core.DayKey,
     node_instance_id: str,
     batch_seq: u64,
     trace_ids: [crimson.core.TraceId],
-) needs { std.sys.Fs } fails { crimson.core.Error } {
+) needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     if trace_ids.is_empty() {
         return
     }
@@ -703,44 +680,49 @@ pub fn SqliteDriver.index_trace_ids(
     let total = trace_ids.len()
     let max_chunk: u64 = 64
     let sql_buf = std.bytes.Bytes.with_capacity(512)
-    let params = Vec.with_capacity<bsqlite.OwnedVal>(std.num.min(total, max_chunk) * 4)
+    let params = Vec.with_capacity<crimson.db.SqlVal>(std.num.min(total, max_chunk) * 4)
+    crimson.db.DbBackend.exec(d.handle, "BEGIN")?
     let res = try {
-        d.db.transaction { mut tx =>
-            let offset: u64 = 0
-            while offset < total {
-                let rem = total - offset
-                let chunk = if rem > max_chunk { max_chunk } else { rem }
-                sql_buf.clear()
-                sql_buf.push_str("INSERT OR IGNORE INTO trace_index (day_key, trace_id, node_instance_id, batch_seq) VALUES ")
-                params.clear()
-                for j in 0..chunk {
-                    if j > 0 { sql_buf.push_byte(44u8) }
-                    let base = j * 4 + 1
-                    sql_buf.push_str("(?")
-                    sql_buf.push_u64(base)
-                    sql_buf.push_str(",?")
-                    sql_buf.push_u64(base + 1)
-                    sql_buf.push_str(",?")
-                    sql_buf.push_u64(base + 2)
-                    sql_buf.push_str(",?")
-                    sql_buf.push_u64(base + 3)
-                    sql_buf.push_byte(41u8)
-                    params.push(bsqlite.OwnedVal.Int(dk))
-                    params.push(bsqlite.OwnedVal.Blob(trace_ids[offset + j].to_bytes()))
-                    params.push(bsqlite.OwnedVal.text(node_instance_id))
-                    params.push(bsqlite.OwnedVal.Int(seq_i64))
-                }
-                let sql = sql_buf.to_str() catch {
-                    std.Malformed { .. } => fail bsqlite.Error.Usage
-                }
-                let _ = tx.exec_params(sql, params.view_of())?
-                offset += chunk
+        let offset: u64 = 0
+        while offset < total {
+            let rem = total - offset
+            let chunk = if rem > max_chunk { max_chunk } else { rem }
+            sql_buf.clear()
+            sql_buf.push_str("INSERT OR IGNORE INTO trace_index (day_key, trace_id, node_instance_id, batch_seq) VALUES ")
+            params.clear()
+            for j in 0..chunk {
+                if j > 0 { sql_buf.push_byte(44u8) }
+                let base = j * 4 + 1
+                sql_buf.push_str("(?")
+                sql_buf.push_u64(base)
+                sql_buf.push_str(",?")
+                sql_buf.push_u64(base + 1)
+                sql_buf.push_str(",?")
+                sql_buf.push_u64(base + 2)
+                sql_buf.push_str(",?")
+                sql_buf.push_u64(base + 3)
+                sql_buf.push_byte(41u8)
+                params.push(crimson.db.SqlVal.Int(dk))
+                params.push(crimson.db.SqlVal.Blob(trace_ids[offset + j].to_bytes()))
+                params.push(crimson.db.SqlVal.text(node_instance_id))
+                params.push(crimson.db.SqlVal.Int(seq_i64))
             }
-        }?
+            let sql = sql_buf.to_str() catch {
+                std.Malformed { .. } => fail crimson.core.Error.storage("failed to encode trace_index SQL")
+            }
+            let _ = crimson.db.DbBackend.exec_params(d.handle, sql, params.view_of())?
+            offset += chunk
+        }
+        crimson.db.DbBackend.exec(d.handle, "COMMIT")?
     }
     match res {
         .Ok(()) => {}
-        .Err(e) => fail bsqlite_err("bsqlite index_trace_ids failed", e)
+        .Err(e) => {
+            if (try crimson.db.DbBackend.exec(d.handle, "ROLLBACK")).is_err() {
+                fail e
+            }
+            fail e
+        }
     }
 }
 
@@ -750,14 +732,15 @@ pub fn SqliteDriver.query_trace_by_id(
     mut d: SqliteDriver,
     trace_id_hex: str,
     limit: u64,
-) -> Vec<StoredBatch> needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> Vec<StoredBatch> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_limit = if limit == 0 { 50u64 } else { std.num.min(limit, 500u64) }
     if (try crimson.core.TraceId.from_hex(trace_id_hex)) is .Ok(tid) {
-        let params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Blob(tid.to_bytes())
-            bsqlite.OwnedVal.Int(eff_limit.to_i64())
+        let params: Vec<crimson.db.SqlVal> = [
+            crimson.db.SqlVal.Blob(tid.to_bytes())
+            crimson.db.SqlVal.Int(eff_limit.to_i64())
         ]
-        if (try d.db.query_params(
+        if (try crimson.db.DbBackend.query_params(
+            d.handle,
             "SELECT tb.node_instance_id, tb.batch_seq, tb.day_key, tb.signal, tb.compression, tb.raw_len, tb.payload FROM trace_index ti INNER JOIN telemetry_batches tb ON tb.node_instance_id = ti.node_instance_id AND tb.batch_seq = ti.batch_seq WHERE ti.trace_id = ?1 ORDER BY tb.batch_seq DESC LIMIT ?2",
             params.view_of(),
         )) is .Ok(rows) {
@@ -769,291 +752,125 @@ pub fn SqliteDriver.query_trace_by_id(
     d.query_batches(.Some(.Traces), trace_id_hex, eff_limit)?
 }
 
-/// Atomically persists `telemetry_batches`, `batch_rollups`, `trace_index`, and Roaring64
-/// `token_index` inside a single SQLite transaction (`STR-03`).
-/// Zero extra index SQL runs when `indices` is empty.
-pub fn SqliteDriver.write_batches_atomic_drain(
-    mut d: SqliteDriver,
-    mut batches: Vec<crimson.db.TelemetryBatch>,
-    mut indices: Vec<BatchIndexEntry>,
-) -> crimson.db.WriteOutcome needs { std.sys.Fs } fails { crimson.core.Error } {
-    if batches.is_empty() && indices.is_empty() {
-        return crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
-    }
-    let warm = std.mem.take(mut d.batch_scratch)
-    let drained = std.mem.replace(mut batches, move warm)
-    let drained_idx = std.mem.take(mut indices)
-    let full_sql = d.insert_sql_full.clone()
-    let full_rollup_sql = d.rollup_sql_full.clone()
-    let sql_buf = std.mem.take(mut d.sql_scratch)
-    let params = std.mem.take(mut d.params_scratch)
-    let rollup_params = Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
-    let inserted: u64 = 0
-    let deduplicated: u64 = 0
-
-    let res = try {
-        d.db.transaction { mut tx =>
-            let chunk_count: u64 = 0
-            for b in move drained {
-                push_batch_params_owned(mut params, mut rollup_params, move b)
-                chunk_count += 1
-                if chunk_count == MAX_MULTI_INSERT_ROWS {
-                    let ch = tx.exec_params(full_sql, params.view_of())?
-                    let _ = tx.exec_params(full_rollup_sql, rollup_params.view_of())?
-                    let ins = if ch < 0 { 0u64 } else { ch.to_u64() }
-                    inserted += ins
-                    if chunk_count > ins {
-                        deduplicated += chunk_count - ins
-                    }
-                    params.clear()
-                    rollup_params.clear()
-                    chunk_count = 0
-                }
-            }
-            if chunk_count > 0 {
-                build_multi_insert_sql(mut sql_buf, chunk_count)
-                let sql = sql_buf.to_str() catch {
-                    std.Malformed { .. } => fail bsqlite.Error.Usage
-                }
-                let ch = tx.exec_params(sql, params.view_of())?
-                build_multi_insert_sql_with_prefix(mut sql_buf, INSERT_ROLLUP_PREFIX, chunk_count)
-                let rsql = sql_buf.to_str() catch {
-                    std.Malformed { .. } => fail bsqlite.Error.Usage
-                }
-                let _ = tx.exec_params(rsql, rollup_params.view_of())?
-                let ins = if ch < 0 { 0u64 } else { ch.to_u64() }
-                inserted += ins
-                if chunk_count > ins {
-                    deduplicated += chunk_count - ins
-                }
-                params.clear()
-                rollup_params.clear()
-            }
-
-            // Persist trace_index and grouped Roaring64 token_index inside the same transaction.
-            let token_posts = Map.new<str, (i64, crimson.db.PostingBitmap)>()
-            let t_params = Vec.with_capacity<bsqlite.OwnedVal>(64 * 4)
-            let t_sql = std.bytes.Bytes.with_capacity(512)
-            for idx_i in 0..drained_idx.len() {
-                let entry = drained_idx[idx_i]
-                let dk = entry.day.to_epoch_days()
-                let seq_i64 = entry.batch_seq.to_i64()
-                if !entry.trace_ids.is_empty() {
-                    let ttotal = entry.trace_ids.len()
-                    let toff: u64 = 0
-                    while toff < ttotal {
-                        let trem = ttotal - toff
-                        let tchunk = if trem > 64u64 { 64u64 } else { trem }
-                        t_sql.clear()
-                        t_sql.push_str("INSERT OR IGNORE INTO trace_index (day_key, trace_id, node_instance_id, batch_seq) VALUES ")
-                        t_params.clear()
-                        for j in 0..tchunk {
-                            if j > 0 { t_sql.push_byte(44u8) }
-                            let base = j * 4 + 1
-                            t_sql.push_str("(?")
-                            t_sql.push_u64(base)
-                            t_sql.push_str(",?")
-                            t_sql.push_u64(base + 1)
-                            t_sql.push_str(",?")
-                            t_sql.push_u64(base + 2)
-                            t_sql.push_str(",?")
-                            t_sql.push_u64(base + 3)
-                            t_sql.push_byte(41u8)
-                            t_params.push(bsqlite.OwnedVal.Int(dk))
-                            t_params.push(bsqlite.OwnedVal.Blob(entry.trace_ids[toff + j].to_bytes()))
-                            t_params.push(bsqlite.OwnedVal.text(entry.node_instance_id))
-                            t_params.push(bsqlite.OwnedVal.Int(seq_i64))
-                        }
-                        let tsql = t_sql.to_str() catch {
-                            std.Malformed { .. } => fail bsqlite.Error.Usage
-                        }
-                        let _ = tx.exec_params(tsql, t_params.view_of())?
-                        toff += tchunk
-                    }
-                }
-                for ti in 0..entry.tokens.len() {
-                    let tok = entry.tokens[ti]
-                    let key = "${std.text.show(dk)}:${tok}"
-                    match token_posts.get_view(key) {
-                        .Some(existing) => {
-                            let bm = existing.1.clone()
-                            bm.insert(entry.batch_seq)
-                            token_posts.insert(key, (dk, bm))
-                        }
-                        .None => {
-                            let bm = crimson.db.PostingBitmap.new()
-                            bm.insert(entry.batch_seq)
-                            token_posts.insert(key, (dk, bm))
-                        }
-                    }
-                }
-            }
-            if !token_posts.is_empty() {
-                let keys = token_posts.keys_view()
-                for ki in 0..keys.len() {
-                    let k = keys[ki]
-                    let .Some(colon) = (try k.find(":")).ok() else { continue }
-                    let tok = k[(colon + 1)..k.len()]
-                    let .Some(pair) = token_posts.get_cloned(k) else { continue }
-                    let dk = pair.0
-                    let bm = pair.1
-                    let qparams: Vec<bsqlite.OwnedVal> = [
-                        bsqlite.OwnedVal.Int(dk)
-                        bsqlite.OwnedVal.text(tok)
-                    ]
-                    if (try tx.query_params(
-                        "SELECT roaring_bitmap FROM token_index WHERE day_key = ?1 AND index_kind = 0 AND token = ?2",
-                        qparams.view_of(),
-                    )) is .Ok(erows) {
-                        if erows.cell(0, 0) is .Some(c) {
-                            if c.as_blob() is .Some(eblob) {
-                                if (try crimson.db.PostingBitmap.decode(eblob)) is .Ok(ebm) {
-                                    bm = crimson.db.PostingBitmap.union_with(bm, ebm)
-                                }
-                            }
-                        }
-                    }
-                    let encoded = bm.encode()
-                    let uparams: Vec<bsqlite.OwnedVal> = [
-                        bsqlite.OwnedVal.Int(dk)
-                        bsqlite.OwnedVal.text(tok)
-                        bsqlite.OwnedVal.Blob(move encoded)
-                    ]
-                    let _ = tx.exec_params(
-                        "INSERT OR REPLACE INTO token_index (day_key, index_kind, token, roaring_bitmap) VALUES (?1, 0, ?2, ?3)",
-                        uparams.view_of(),
-                    )?
-                }
-            }
-            crimson.db.WriteOutcome { inserted: inserted, deduplicated: deduplicated }
-        }?
-    }
-    params.clear()
-    d.sql_scratch = move sql_buf
-    d.params_scratch = move params
-    match res {
-        .Ok(outcome) => outcome
-        .Err(e) => fail bsqlite_err("bsqlite atomic write transaction failed", e)
-    }
-}
-
 test "bsqlite live queries persist rollups atomically, prune retention, track uptime, and guard SQL" {
     provide { std.sys.Host } {
-        let td = std.r#test.TempDir.with_prefix("crimson-bsqlite-q-")?
-        defer {
-            td.close_quiet()
-        }
-        let db_path = td.join("crimson.db")?
-        let d = SqliteDriver.open(db_path, 5000)?
-        let res = try {
-            let old_day = crimson.core.DayKey.from_ymd_strict(2026, 12, 20)?
-            let today = crimson.core.DayKey.from_ymd_strict(2026, 12, 30)?
-            let b_old = crimson.db.TelemetryBatch {
-                id: crimson.db.BatchId { node_instance_id: "q1", batch_seq: crimson.core.BatchSeq { value: 1 } }
-                day: old_day
-                signal: .Logs
-                schema_version: 1
-                compression: .None
-                payload: std.bytes.of_str("old log line")
-                raw_len: 12
-                rollup: crimson.db.BatchRollup {
-                    min_received_ns: crimson.core.TimestampNs { raw: 100 }
-                    max_received_ns: crimson.core.TimestampNs { raw: 200 }
-                    max_severity: .Warn
-                    max_span_duration_ns: 0
-                    red: [crimson.db.ServiceRollup {
-                        service: "orders"
-                        environment: "prod"
-                        version: "v1"
-                        counts: crimson.db.RedCounts { requests: 10, errors: 1, total_duration_ns: 5000, max_duration_ns: 900 }
-                    }]
-                    latency_kll_bytes: []
+        provide { BsqliteBackend } {
+            let td = std.r#test.TempDir.with_prefix("crimson-bsqlite-q-")?
+            defer {
+                td.close_quiet()
+            }
+            let db_path = td.join("crimson.db")?
+            let d = SqliteDriver.open(db_path, 5000)?
+            let res = try {
+                let old_day = crimson.core.DayKey.from_ymd_strict(2026, 12, 20)?
+                let today = crimson.core.DayKey.from_ymd_strict(2026, 12, 30)?
+                let b_old = crimson.db.TelemetryBatch {
+                    id: crimson.db.BatchId { node_instance_id: "q1", batch_seq: crimson.core.BatchSeq { value: 1 } }
+                    day: old_day
+                    signal: .Logs
+                    schema_version: 1
+                    compression: .None
+                    payload: std.bytes.of_str("old log line")
+                    raw_len: 12
+                    rollup: crimson.db.BatchRollup {
+                        min_received_ns: crimson.core.TimestampNs { raw: 100 }
+                        max_received_ns: crimson.core.TimestampNs { raw: 200 }
+                        max_severity: .Warn
+                        max_span_duration_ns: 0
+                        red: [crimson.db.ServiceRollup {
+                            service: "orders"
+                            environment: "prod"
+                            version: "v1"
+                            counts: crimson.db.RedCounts { requests: 10, errors: 1, total_duration_ns: 5000, max_duration_ns: 900 }
+                        }]
+                        latency_kll_bytes: []
+                    }
+                    trace_filter_bytes: []
                 }
-                trace_filter_bytes: []
+                let b_new = crimson.db.TelemetryBatch {
+                    id: crimson.db.BatchId { node_instance_id: "q1", batch_seq: crimson.core.BatchSeq { value: 2 } }
+                    day: today
+                    signal: .Logs
+                    schema_version: 1
+                    compression: .None
+                    payload: std.bytes.of_str("fresh needle log line")
+                    raw_len: 21
+                    rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: 300 })
+                    trace_filter_bytes: []
+                }
+                let _ = d.write_batches([b_old, b_new])?
+                assert d.query_rollups(10)?.len() == 2
+
+                let found = d.query_batches(.Some(.Logs), "needle", 10)?
+                assert found.len() == 1
+                assert found[0].batch_seq == 2
+
+                let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+                let b_tok = crimson.db.TelemetryBatch {
+                    id: crimson.db.BatchId { node_instance_id: "q1", batch_seq: crimson.core.BatchSeq { value: 3 } }
+                    day: today
+                    signal: .Logs
+                    schema_version: 1
+                    compression: .None
+                    payload: std.bytes.of_str("indexed raretoken99 event")
+                    raw_len: 25
+                    rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: 400 })
+                    trace_filter_bytes: []
+                }
+                let idx_entry = crimson.db.BatchIndexEntry {
+                    day: today
+                    node_instance_id: "q1"
+                    batch_seq: 3
+                    trace_ids: [tid]
+                    tokens: ["raretoken99"]
+                }
+                let b_vec: Vec<crimson.db.TelemetryBatch> = [b_tok]
+                let i_vec: Vec<crimson.db.BatchIndexEntry> = [idx_entry]
+                let aw = d.write_batches_atomic_drain(mut b_vec, mut i_vec)?
+                assert aw.inserted == 1
+                let cands = d.query_token_candidates("raretoken99", 10)?
+                assert cands.len() == 1
+                assert cands[0] == 3
+                let via_tok = d.query_batches(.Some(.Logs), "raretoken99", 10)?
+                assert via_tok.len() == 1
+                assert via_tok[0].batch_seq == 3
+                let traced = d.query_trace_by_id("0123456789abcdef0011223344556677", 10)?
+                assert traced.len() == 1
+                assert traced[0].batch_seq == 3
+
+                let ret = d.exec_retention(today, 1)?
+                assert ret.deleted_partitions == 1
+                assert ret.deleted_batches == 1
+                assert d.batch_count()? == 2
+                assert d.query_rollups(10)?.len() == 2
+
+                d.upsert_uptime_state(StoredUptime {
+                    check_id: "api-hb"
+                    state: "down"
+                    last_ts_ms: 1000
+                    consecutive_failures: 1
+                    consecutive_successes: 0
+                    open_incident: true
+                })?
+                d.record_uptime_hourly("api-hb", 10, false, 0)?
+                d.upsert_incident(StoredIncident {
+                    id: "hb:api-hb:1000"
+                    source_kind: "heartbeat"
+                    source_id: "api-hb"
+                    opened_at_ms: 1000
+                    recovered_at_ms: .None
+                    summary: "heartbeat missed"
+                })?
+                assert d.query_uptime()?.len() == 1
+                assert d.query_incidents(10)?.len() == 1
+
+                let sql_ok = d.run_readonly_sql_json("SELECT COUNT(*) FROM telemetry_batches", 10)?
+                assert sql_ok.contains("[2]")
+                assert (try d.run_readonly_sql_json("DELETE FROM telemetry_batches", 10)).is_err()
+                assert (try d.run_readonly_sql_json("SELECT 1; DROP TABLE telemetry_batches", 10)).is_err()
             }
-            let b_new = crimson.db.TelemetryBatch {
-                id: crimson.db.BatchId { node_instance_id: "q1", batch_seq: crimson.core.BatchSeq { value: 2 } }
-                day: today
-                signal: .Logs
-                schema_version: 1
-                compression: .None
-                payload: std.bytes.of_str("fresh needle log line")
-                raw_len: 21
-                rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: 300 })
-                trace_filter_bytes: []
-            }
-            let _ = d.write_batches([b_old, b_new])?
-            assert d.query_rollups(10)?.len() == 2
-
-            let found = d.query_batches(.Some(.Logs), "needle", 10)?
-            assert found.len() == 1
-            assert found[0].batch_seq == 2
-
-            let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
-            let b_tok = crimson.db.TelemetryBatch {
-                id: crimson.db.BatchId { node_instance_id: "q1", batch_seq: crimson.core.BatchSeq { value: 3 } }
-                day: today
-                signal: .Logs
-                schema_version: 1
-                compression: .None
-                payload: std.bytes.of_str("indexed raretoken99 event")
-                raw_len: 25
-                rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: 400 })
-                trace_filter_bytes: []
-            }
-            let idx_entry = BatchIndexEntry {
-                day: today
-                node_instance_id: "q1"
-                batch_seq: 3
-                trace_ids: [tid]
-                tokens: ["raretoken99"]
-            }
-            let b_vec: Vec<crimson.db.TelemetryBatch> = [b_tok]
-            let i_vec: Vec<BatchIndexEntry> = [idx_entry]
-            let aw = d.write_batches_atomic_drain(mut b_vec, mut i_vec)?
-            assert aw.inserted == 1
-            let cands = d.query_token_candidates("raretoken99", 10)?
-            assert cands.len() == 1
-            assert cands[0] == 3
-            let via_tok = d.query_batches(.Some(.Logs), "raretoken99", 10)?
-            assert via_tok.len() == 1
-            assert via_tok[0].batch_seq == 3
-            let traced = d.query_trace_by_id("0123456789abcdef0011223344556677", 10)?
-            assert traced.len() == 1
-            assert traced[0].batch_seq == 3
-
-            let ret = d.exec_retention(today, 1)?
-            assert ret.deleted_partitions == 1
-            assert ret.deleted_batches == 1
-            assert d.batch_count()? == 2
-            assert d.query_rollups(10)?.len() == 2
-
-            d.upsert_uptime_state(StoredUptime {
-                check_id: "api-hb"
-                state: "down"
-                last_ts_ms: 1000
-                consecutive_failures: 1
-                consecutive_successes: 0
-                open_incident: true
-            })?
-            d.record_uptime_hourly("api-hb", 10, false, 0)?
-            d.upsert_incident(StoredIncident {
-                id: "hb:api-hb:1000"
-                source_kind: "heartbeat"
-                source_id: "api-hb"
-                opened_at_ms: 1000
-                recovered_at_ms: .None
-                summary: "heartbeat missed"
-            })?
-            assert d.query_uptime()?.len() == 1
-            assert d.query_incidents(10)?.len() == 1
-
-            let sql_ok = d.run_readonly_sql_json("SELECT COUNT(*) FROM telemetry_batches", 10)?
-            assert sql_ok.contains("[2]")
-            assert (try d.run_readonly_sql_json("DELETE FROM telemetry_batches", 10)).is_err()
-            assert (try d.run_readonly_sql_json("SELECT 1; DROP TABLE telemetry_batches", 10)).is_err()
+            SqliteDriver.close(move d)
+            res?
         }
-        SqliteDriver.close(move d)
-        res?
     }
 }

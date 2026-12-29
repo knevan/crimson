@@ -2,12 +2,9 @@ Package {
     name: "crimson.turso"
     version: "0.1.0"
     src: "src"
+    entry: "crimson.turso.main"
     deps: [
-        Dep { name: "crimson", source: .Path { path: ".." } }
-    ]
-    grants: [
-        Grant { via: ["crimson", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["crimson", "http", "tls.io"], caps: [.Fs, .Net] }
+        Dep { name: "crimson", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     ffi: Ffi {
         symbols: [
@@ -21,10 +18,15 @@ Package {
             "sqlite3_step"
             "sqlite3_reset"
             "sqlite3_finalize"
+            "sqlite3_bind_null"
             "sqlite3_bind_int64"
+            "sqlite3_bind_double"
             "sqlite3_bind_text"
             "sqlite3_bind_blob"
+            "sqlite3_column_count"
+            "sqlite3_column_type"
             "sqlite3_column_int64"
+            "sqlite3_column_double"
             "sqlite3_column_bytes"
             "sqlite3_column_text"
             "sqlite3_column_blob"

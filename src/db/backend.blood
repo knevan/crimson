@@ -1,0 +1,125 @@
+namespace crimson.db
+
+/// Backend-agnostic SQL parameter / cell value shared between pure-Blood `bsqlite`
+/// and the optional native `TursoDB` (`turso_sqlite3`) driver.
+pub enum SqlVal {
+    Null
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+@inline
+pub fn SqlVal.text(s: str) -> SqlVal {
+    .Text(s.clone())
+}
+
+@inline
+pub fn SqlVal.blob(b: [u8]) -> SqlVal {
+    .Blob(b.to_vec())
+}
+
+@inline
+pub fn SqlVal.is_null(v: SqlVal) -> bool {
+    match v {
+        .Null => true
+        _ => false
+    }
+}
+
+@inline
+pub fn SqlVal.as_i64(v: SqlVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+@inline
+pub fn SqlVal.as_f64(v: SqlVal) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x)
+        _ => .None
+    }
+}
+
+@inline
+pub fn SqlVal.as_str(v: SqlVal) -> Option<view str> from { v } {
+    match v {
+        .Text(s) => .Some(s)
+        _ => .None
+    }
+}
+
+@inline
+pub fn SqlVal.as_blob(v: SqlVal) -> Option<[u8]> from { v } {
+    match v {
+        .Blob(b) => .Some(b.view_of())
+        _ => .None
+    }
+}
+
+/// Flat row-major query result (single contiguous `Vec<SqlVal>` allocation).
+pub struct SqlRows {
+    pub cells: Vec<SqlVal>
+    pub num_cols: u64
+    pub num_rows: u64
+}
+
+pub fn SqlRows.empty() -> SqlRows {
+    SqlRows {
+        cells: []
+        num_cols: 0
+        num_rows: 0
+    }
+}
+
+@inline
+pub fn SqlRows.len(r: SqlRows) -> u64 {
+    r.num_rows
+}
+
+@inline
+pub fn SqlRows.cell(r: SqlRows, row: u64, col: u64) -> Option<view SqlVal> {
+    if row >= r.num_rows || col >= r.num_cols {
+        return .None
+    }
+    let idx = row * r.num_cols + col
+    r.cells.get_view(idx)
+}
+
+/// Secondary-index metadata (`trace_index` + inverted Roaring64 `token_index`) committed
+/// atomically in the same transaction as `telemetry_batches` and `batch_rollups`.
+pub struct BatchIndexEntry {
+    pub day: crimson.core.DayKey
+    pub node_instance_id: str
+    pub batch_seq: u64
+    pub trace_ids: Vec<crimson.core.TraceId>
+    pub tokens: Vec<str>
+}
+
+/// Open storage backend service implemented by `crimson.db.sqlite.BsqliteBackend`
+/// (default, pure Blood, zero FFI) and `crimson.db.turso.TursoBackend` (optional native TursoDB).
+///
+/// Hot-path batch ingestion (`write_batches_atomic` / `write_batches_borrowed`) executes inside
+/// the backend so `bsqlite` keeps chunked 64-row multi-INSERT with zero-copy blob moves while
+/// `turso_sqlite3` uses cached `sqlite3_prepare_v2` + `SQLITE_STATIC` zero-copy binds.
+pub service DbBackend {
+    fn engine_name() -> str
+    fn open_rw(path: str, busy_timeout_ms: u64) -> u64 fails { crimson.core.Error }
+    fn open_ro(path: str) -> u64 fails { crimson.core.Error }
+    fn close(handle: u64)
+    fn libversion(handle: u64) -> str
+    fn journal_mode(handle: u64) -> str fails { crimson.core.Error }
+    fn exec(handle: u64, sql: str) fails { crimson.core.Error }
+    fn exec_params(handle: u64, sql: str, params: [SqlVal]) -> i64 fails { crimson.core.Error }
+    fn query(handle: u64, sql: str) -> SqlRows fails { crimson.core.Error }
+    fn query_params(handle: u64, sql: str, params: [SqlVal]) -> SqlRows fails { crimson.core.Error }
+    fn write_batches_borrowed(handle: u64, batches: [TelemetryBatch]) -> WriteOutcome fails { crimson.core.Error }
+    fn write_batches_atomic(
+        handle: u64,
+        mut batches: Vec<TelemetryBatch>,
+        mut indices: Vec<BatchIndexEntry>,
+    ) -> WriteOutcome fails { crimson.core.Error }
+}

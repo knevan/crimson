@@ -133,7 +133,7 @@ pub fn RuntimeStats.empty() -> RuntimeStats {
 /// Sends compressed telemetry batches to a bounded channel drained periodically to SQLite.
 pub linear struct CrimsonHandler {
     pub tx: std.sync.Sink<crimson.db.TelemetryBatch>
-    pub idx_tx: std.sync.Sink<crimson.db.sqlite.BatchIndexEntry>
+    pub idx_tx: std.sync.Sink<crimson.db.BatchIndexEntry>
     pub hb_tx: std.sync.Sink<HeartbeatEvent>
     pub q_tx: std.sync.Sink<LiveQueryRequest>
     pub scratch: crimson.pipeline.WorkerScratch
@@ -161,7 +161,7 @@ pub linear struct CrimsonHandler {
 
 pub fn CrimsonHandler.new(
     move tx: std.sync.Sink<crimson.db.TelemetryBatch>,
-    move idx_tx: std.sync.Sink<crimson.db.sqlite.BatchIndexEntry>,
+    move idx_tx: std.sync.Sink<crimson.db.BatchIndexEntry>,
     move hb_tx: std.sync.Sink<HeartbeatEvent>,
     move q_tx: std.sync.Sink<LiveQueryRequest>,
     options: ServerOptions,
@@ -297,7 +297,10 @@ priv fn status_json(h: CrimsonHandler) -> str {
     let out = std.bytes.Bytes.with_capacity(384)
     out.push_str("{\"ok\":true,\"version\":\"")
     out.push_str(crimson.version())
-    out.push_str("\",\"storage_engine\":\"bsqlite\",\"journal_mode\":\"")
+    let eng_label = if h.engine_version.starts_with("bsqlite") { "bsqlite" } else { "turso" }
+    out.push_str("\",\"storage_engine\":\"")
+    out.push_str(eng_label)
+    out.push_str("\",\"journal_mode\":\"")
     out.push_str(h.journal_mode)
     out.push_str("\",\"engine_version\":\"")
     out.push_str(h.engine_version)
@@ -417,7 +420,7 @@ priv fn persist_batch(
     } else {
         let tokens = extract_search_tokens(payload, 24)
         if !meta.trace_ids.is_empty() || !tokens.is_empty() {
-            let idx = crimson.db.sqlite.BatchIndexEntry {
+            let idx = crimson.db.BatchIndexEntry {
                 day: h.today
                 node_instance_id: h.node_id.clone()
                 batch_seq: seq
@@ -511,7 +514,7 @@ priv fn drain_queries(
     mut db: crimson.db.sqlite.SqliteDriver,
     mut qcache: crimson.analytics.QueryCache,
     db_epoch: u64,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, crimson.db.DbBackend } {
     loop {
         let req = match q_ch.try_recv() {
             .Ok(r) => r
@@ -1169,11 +1172,11 @@ priv fn parse_ipv4_host_u32(host: str) -> u32 fails { crimson.core.Error } {
 priv fn flush_pending_to_db(
     mut db: crimson.db.sqlite.SqliteDriver,
     mut pending: Vec<crimson.db.TelemetryBatch>,
-    mut pending_idx: Vec<crimson.db.sqlite.BatchIndexEntry>,
+    mut pending_idx: Vec<crimson.db.BatchIndexEntry>,
     flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
     flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { crimson.db.DbBackend } {
     let pending_len = pending.len()
     if pending_len == 0 && pending_idx.is_empty() {
         return false
@@ -1210,7 +1213,7 @@ priv fn drain_heartbeats(
     hb_ch: std.sync.Channel<HeartbeatEvent>,
     mut db: crimson.db.sqlite.SqliteDriver,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Clock, crimson.db.DbBackend } {
     let hb_buf = Vec.new<HeartbeatEvent>()
     let _ = hb_ch.drain(mut hb_buf)
     if hb_buf.is_empty() {
@@ -1257,7 +1260,7 @@ priv fn drain_heartbeats(
 /// day rollover, and refreshes Linux host metrics when enabled.
 priv fn run_periodic_flusher(
     ch: std.sync.Channel<crimson.db.TelemetryBatch>,
-    idx_ch: std.sync.Channel<crimson.db.sqlite.BatchIndexEntry>,
+    idx_ch: std.sync.Channel<crimson.db.BatchIndexEntry>,
     hb_ch: std.sync.Channel<HeartbeatEvent>,
     q_ch: std.sync.Channel<LiveQueryRequest>,
     mut db: crimson.db.sqlite.SqliteDriver,
@@ -1269,11 +1272,11 @@ priv fn run_periodic_flusher(
     flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
     host_mem_avail: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, crimson.db.DbBackend } {
     let interval_ms = if flush_interval_ms == 0 { DEFAULT_FLUSH_INTERVAL_MS } else { flush_interval_ms }
     let max_batch = if flush_batch_size == 0 { DEFAULT_FLUSH_BATCH_SIZE } else { flush_batch_size }
     let pending = Vec.with_capacity<crimson.db.TelemetryBatch>(max_batch)
-    let pending_idx = Vec.with_capacity<crimson.db.sqlite.BatchIndexEntry>(max_batch)
+    let pending_idx = Vec.with_capacity<crimson.db.BatchIndexEntry>(max_batch)
     let qcache = crimson.analytics.QueryCache.new(256, 4 * 1024 * 1024, 2_000_000_000) catch {
         crimson.core.Error { .. } => return
     }
@@ -2235,7 +2238,7 @@ priv fn run_http_listener_loop(
 /// with a dedicated periodic batch flusher on the main thread.
 pub fn run_http_server(
     options: ServerOptions,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { crimson.core.Error } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, crimson.db.DbBackend } fails { crimson.core.Error } {
     let auth_cfg = crimson.pipeline.IngestAuthConfig.from_secret(
         options.ingest_token,
         options.allow_insecure_non_loopback,
@@ -2285,14 +2288,15 @@ pub fn run_http_server(
     let mode_label = if options.read_only { "web" } else { "serve" }
     let display_host = if is_v6 { "[${options.host}]" } else { options.host }
     let grpc_note = if options.grpc_port > 0 { ", grpc: :${std.text.show(options.grpc_port)}" } else { "" }
+    let engine_label = crimson.db.DbBackend.engine_name()
     std.sys.Stdio.write_out(
-        "crimson ${mode_label} listening on http://${display_host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: bsqlite ${engine_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(init_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)}${grpc_note})\n"
+        "crimson ${mode_label} listening on http://${display_host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: ${engine_label} ${engine_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(init_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)}${grpc_note})\n"
     ) catch {
         std.sys.IoError { .. } => {}
     }
 
     let ch = std.sync.Channel.new<crimson.db.TelemetryBatch>(DEFAULT_FLUSH_QUEUE_CAP)
-    let idx_ch = std.sync.Channel.new<crimson.db.sqlite.BatchIndexEntry>(DEFAULT_FLUSH_QUEUE_CAP)
+    let idx_ch = std.sync.Channel.new<crimson.db.BatchIndexEntry>(DEFAULT_FLUSH_QUEUE_CAP)
     let hb_ch = std.sync.Channel.new<HeartbeatEvent>(256)
     let q_ch = std.sync.Channel.new<LiveQueryRequest>(128)
     let flushed_batches = std.sync.Shared.new_atomic<u64>(init_batches)
@@ -2484,7 +2488,7 @@ pub fn run_http_server(
 /// Returns a compact JSON summary of the SQLite (`bsqlite`) database in `data_dir`.
 pub fn format_db_info_json(
     data_dir: str,
-) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+) -> str needs { std.sys.Fs, crimson.db.DbBackend } fails { crimson.core.Error } {
     std.sys.Fs.make_dir_all(data_dir) catch {
         e => fail crimson.core.Error.storage("failed to create data_dir '${data_dir}': ${std.text.show(e)}")
     }
@@ -2495,8 +2499,11 @@ pub fn format_db_info_json(
     let batches = db.batch_count() catch { crimson.core.Error { .. } => 0 }
     let bytes = db.total_bytes() catch { crimson.core.Error { .. } => 0 }
     crimson.db.sqlite.SqliteDriver.close(move db)
+    let eng = crimson.db.DbBackend.engine_name()
     let out = std.bytes.Bytes.with_capacity(192)
-    out.push_str("{\"engine\":\"bsqlite\",\"journal_mode\":")
+    out.push_str("{\"engine\":")
+    std.json.push_str_with(mut out, eng, std.json.PutStrOptions {})
+    out.push_str(",\"journal_mode\":")
     std.json.push_str_with(mut out, mode, std.json.PutStrOptions {})
     out.push_str(",\"libversion\":")
     std.json.push_str_with(mut out, ver, std.json.PutStrOptions {})
@@ -2508,14 +2515,14 @@ pub fn format_db_info_json(
     std.json.push_str_with(mut out, db_path, std.json.PutStrOptions {})
     out.push_str("}")
     out.to_str() catch {
-        std.Malformed { .. } => "{\"engine\":\"bsqlite\"}"
+        std.Malformed { .. } => "{\"engine\":\"${eng}\"}"
     }
 }
 
-/// Runs the live JSON-RPC 2.0 MCP server over `stdin`/`stdout` backed by pure-Blood `bsqlite`.
+/// Runs the live JSON-RPC 2.0 MCP server over `stdin`/`stdout` backed by the active `DbBackend`.
 pub fn run_mcp_stdio(
     data_dir: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { crimson.core.Error } {
+) needs { std.sys.Fs, std.sys.Stdio, crimson.db.DbBackend } fails { crimson.core.Error } {
     std.sys.Fs.make_dir_all(data_dir) catch {
         e => fail crimson.core.Error.storage("failed to create data_dir '${data_dir}': ${std.text.show(e)}")
     }
