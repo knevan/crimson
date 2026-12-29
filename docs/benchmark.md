@@ -6,6 +6,23 @@ All numbers below were measured directly from real Crimson builds and container 
 
 Workflow: [../.github/workflows/benchmark.yml](../.github/workflows/benchmark.yml) (`workflow_dispatch`, `blood 0.0.26`, `bsqlite` WAL, auto-sharded `shards: 4` on GitHub Actions runners, Python `http.client` 8 threads × 128 spans/req = **`256,000` spans**).
 
+### Run `52569871845` — `--release --opt 3 --lto full` + Linux `io_uring` (`CrimsonUringApp`) + `CachePadded` + `@inline` (commit `060b704`, all jobs passed)
+
+Run: https://github.com/knevan/crimson/actions/runs/52569871845
+
+| Target | Binary Size | Spans/s (OTLP/HTTP JSON, 128/req, 4 shards) | Elapsed | Disk/span | Persisted / Dropped / Errors | `bench_trace_bloom_lookup` | Peak RSS (`blood bench`) |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- |
+| **Windows x86-64** (`x86_64-pc-windows-msvc`, `Poll`) | **6.66 MiB** (`6,979,072` B) | **473,475** | `0.541 s` | **13.47 B** | `2,000 / 0 / 0` | `11.91 ns` | `3.4–3.9 MiB` |
+| **Linux x86-64 glibc** (`x86_64-unknown-linux-gnu`, `io_uring`) | **6.58 MiB** (`6,904,776` B) | **740,357** | `0.346 s` | **13.49 B** | `2,000 / 0 / 0` | `9.24 ns` | `2.2–2.5 MiB` |
+| **Linux ARM64** (`aarch64-unknown-linux-gnu`, `io_uring`) | **5.73 MiB** (`6,008,712` B) | **563,320** | `0.454 s` | **13.58 B** | `2,000 / 0 / 0` | `10.32 ns` | `1.7–2.0 MiB` |
+| **Linux x86-64 musl** (`x86_64-unknown-linux-musl`, `io_uring`) | **6.59 MiB** (`6,906,248` B) | **1,509,082** | `0.170 s` | **13.45 B** | `2,000 / 0 / 0` | `4.67 ns` | `2.2–2.5 MiB` |
+
+> **CPU-normalized `io_uring` vs `Poll` comparison (`52569871845` vs `52560134307`):**
+> - **Linux ARM64** (identical CPU class: `10.32 ns` vs `10.33 ns`): **518,944 → 563,320 spans/s (+8.6%)**.
+> - **Linux x86-64 musl** (faster VM: `4.67 ns` vs `9.64 ns`, 2.06× faster CPU): raw throughput jumped **619,942 → 1,509,082 spans/s (2.43×)**, ~**+18%** after normalizing for CPU speed.
+> - **Linux x86-64 glibc** (identical CPU class: `9.24 ns` vs `9.22 ns`): **798,518 → 740,357 spans/s (−7.3%)**, within Python `http.client` noise.
+> - `compare-engines` passed in 14 s (now also pulling `grafana/loki:latest` `220 MB` and `victoriametrics/victoria-logs:latest` `45.5 MB`).
+
 ### Run `52560134307` — `--release --opt 3 --lto full` (commit `450da6d`, all jobs passed)
 
 Run: https://github.com/knevan/crimson/actions/runs/52560134307

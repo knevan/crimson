@@ -2,7 +2,7 @@
 
 **Single-binary observability, telemetry, uptime monitoring, and alerting engine.**
 
-No external database server, no JVM, no container stack, and no Turso Cloud / `libsql` / `sqld` dependency, just one self-contained executable written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) backed by pure-Blood **`bsqlite`** (SQLite 3, WAL) by default, with an optional native **TursoDB** (`tursodatabase/turso`, MVCC) driver isolated under [turso/](turso/). On Linux (`--opt 3 --lto full`), it ships as a **6.39 MiB** x86-64 binary (**5.55 MiB** ARM64) ingesting up to **799k spans/s** on GitHub Actions CI runners (see [benchmarks](docs/benchmark.md)).
+No external database server, no JVM, no container stack, and no Turso Cloud / `libsql` / `sqld` dependency, just one self-contained executable written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) backed by pure-Blood **`bsqlite`** (SQLite 3, WAL) by default, with an optional native **TursoDB** (`tursodatabase/turso`, MVCC) driver isolated under [turso/](turso/). On Linux (`--opt 3 --lto full`, `io_uring`), it ships as a **6.59 MiB** static x86-64 musl binary (**5.73 MiB** ARM64) ingesting **740k–1.51M spans/s** on GitHub Actions CI runners (see [benchmarks](docs/benchmark.md)).
 
 [Releases](https://github.com/knevan/crimson/releases) · [Benchmarks](docs/benchmark.md) · [Limitations](docs/limitation.md)
 
