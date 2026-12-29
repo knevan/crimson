@@ -1,7 +1,7 @@
 namespace crimson.server
 
 /// Access role for HTTP JSON API, SSE streams, and Grafana endpoints.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Ord)
 pub enum AuthRole {
     ReadOnly
     Operator
@@ -13,4 +13,33 @@ pub struct BindConfig {
     pub host: str
     pub port: u16
     pub require_auth: bool
+}
+
+/// Returns `true` when `actual` satisfies `required` under hierarchical RBAC.
+pub fn role_allows(actual: AuthRole, required: AuthRole) -> bool {
+    let rank_a: u8 = match actual {
+        .ReadOnly => 0
+        .Operator => 1
+        .Admin => 2
+    }
+    let rank_r: u8 = match required {
+        .ReadOnly => 0
+        .Operator => 1
+        .Admin => 2
+    }
+    rank_a >= rank_r
+}
+
+/// Generates a compact OpenAPI 3.1 document describing Crimson's HTTP & Grafana-compatible endpoints.
+pub fn openapi_spec_json() -> str {
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Crimson Observability API\",\"version\":\"${crimson.version()}\"},\"paths\":{\"/status\":{\"get\":{\"summary\":\"Public status page\"}},\"/api/status\":{\"get\":{\"summary\":\"JSON status summary\"}},\"/api/health\":{\"get\":{\"summary\":\"Node health check\"}},\"/api/stream\":{\"get\":{\"summary\":\"Real-time SSE event stream\"}},\"/api/v1/query\":{\"get\":{\"summary\":\"Prometheus-compatible instant query\"}},\"/api/v1/query_range\":{\"get\":{\"summary\":\"Prometheus-compatible range query\"}},\"/loki/api/v1/query\":{\"get\":{\"summary\":\"Loki-compatible log query\"}},\"/api/traces/{trace_id}\":{\"get\":{\"summary\":\"Tempo-compatible trace lookup\"}}}}"
+}
+
+test "RBAC hierarchy and OpenAPI document generation" {
+    assert role_allows(.Admin, .ReadOnly)
+    assert role_allows(.Admin, .Operator)
+    assert role_allows(.Operator, .ReadOnly)
+    assert !role_allows(.ReadOnly, .Operator)
+    assert !role_allows(.Operator, .Admin)
+    assert openapi_spec_json().contains("\"openapi\":\"3.1.0\"")
 }

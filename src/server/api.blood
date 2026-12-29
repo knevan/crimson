@@ -1,0 +1,114 @@
+namespace crimson.server
+
+/// Route authorization classification for Crimson's HTTP query, SSE, and Grafana APIs.
+@derive(Copy, Eq)
+pub enum ApiRoute {
+    PublicStatusPage
+    PublicStatusJson
+    OpenApiSpec
+    Health
+    LiveStreamSse
+    PromInstantQuery
+    PromRangeQuery
+    LokiQuery
+    TempoTraceLookup
+    AdminReload
+    NotFound
+}
+
+pub fn classify_api_route(method: str, path: str) -> ApiRoute {
+    if method == "POST" && path == "/api/admin/reload" {
+        return .AdminReload
+    }
+    if method != "GET" {
+        return .NotFound
+    }
+    if path == "/status" {
+        .PublicStatusPage
+    } else if path == "/api/status" {
+        .PublicStatusJson
+    } else if path == "/openapi.json" {
+        .OpenApiSpec
+    } else if path == "/api/health" {
+        .Health
+    } else if path == "/api/stream" {
+        .LiveStreamSse
+    } else if path == "/api/v1/query" {
+        .PromInstantQuery
+    } else if path == "/api/v1/query_range" {
+        .PromRangeQuery
+    } else if path == "/loki/api/v1/query" {
+        .LokiQuery
+    } else if path.starts_with("/api/traces/") {
+        .TempoTraceLookup
+    } else {
+        .NotFound
+    }
+}
+
+/// Returns the minimum RBAC role required to access `route`, or `None` for public routes.
+pub fn required_role_for(route: ApiRoute) -> Option<AuthRole> {
+    match route {
+        .PublicStatusPage | .PublicStatusJson | .OpenApiSpec => .None
+        .AdminReload => .Some(.Admin)
+        .NotFound => .None
+        _ => .Some(.ReadOnly)
+    }
+}
+
+/// Formats one Server-Sent Events (SSE) frame safely (stripping CR/LF from event/id headers).
+pub fn format_sse_event(event_name: str, id: Option<str>, json_data: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json_data.len() + 64)
+    let safe_event = event_name.replace("\r", "").replace("\n", "")
+    out.push_str("event: ${safe_event}\n")
+    if id is .Some(eid) {
+        let safe_id = eid.replace("\r", "").replace("\n", "")
+        out.push_str("id: ${safe_id}\n")
+    }
+    let lines = json_data.lines()
+    if lines.is_empty() {
+        out.push_str("data: \n")
+    } else {
+        for i in 0..lines.len() {
+            out.push_str("data: ${lines[i]}\n")
+        }
+    }
+    out.push_str("\n")
+    out.to_str() catch {
+        std.Malformed { .. } => "event: error\ndata: {}\n\n"
+    }
+}
+
+/// Formats a Prometheus HTTP API (`/api/v1/query`) instant vector JSON envelope for Grafana.
+pub fn format_prom_vector_json(metric_name: str, value: f64, timestamp_s: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"__name__\":")
+    std.json.push_str_with(mut out, metric_name, std.json.PutStrOptions {})
+    out.push_str("},\"value\":[")
+    out.push_str(std.text.show(timestamp_s))
+    out.push_str(",")
+    std.json.push_str_with(mut out, std.text.show(value), std.json.PutStrOptions {})
+    out.push_str("]}]}}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"status\":\"error\"}"
+    }
+}
+
+test "server routes, SSE framing, and Grafana Prometheus response format cleanly" {
+    assert classify_api_route("GET", "/api/stream") == .LiveStreamSse
+    assert classify_api_route("GET", "/api/v1/query") == .PromInstantQuery
+    assert classify_api_route("GET", "/api/traces/abc") == .TempoTraceLookup
+    assert classify_api_route("POST", "/api/admin/reload") == .AdminReload
+    assert required_role_for(.PublicStatusPage).is_none()
+    assert required_role_for(.AdminReload) == .Some(.Admin)
+    assert required_role_for(.PromInstantQuery) == .Some(.ReadOnly)
+
+    let sse = format_sse_event("log\ninjected", .Some("42"), "{\"msg\":\"hi\"}")
+    assert sse.starts_with("event: loginjected\n")
+    assert sse.contains("id: 42\n")
+    assert sse.ends_with("data: {\"msg\":\"hi\"}\n\n")
+
+    let prom = format_prom_vector_json("up", 1.0, 1700000000.0)
+    assert prom.contains("\"resultType\":\"vector\"")
+    assert prom.contains("\"__name__\":\"up\"")
+}

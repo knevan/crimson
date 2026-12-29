@@ -7,58 +7,139 @@ pub enum OutputFormat {
     Json
 }
 
-/// Top-level CLI subcommands.
+/// Top-level CLI subcommands matching Crimson's scriptable CLI surface.
 @derive(Copy, Eq)
 pub enum Command {
     Serve
     Web
     Mcp
-    Query
-    Uptime
-    Errors
+    Logs
+    Spans
+    Metrics
     Services
+    Service
+    Patterns
+    Errors
     Deploys
+    Uptime
     Slo
     Export
+    Query
     CheckConfig
     Help
     Version
 }
 
+/// Parsed CLI invocation including subcommand and output format flag (`--json`).
+@derive(Copy, Eq)
+pub struct ParsedCli {
+    pub command: Command
+    pub format: OutputFormat
+}
+
 pub fn parse_command(args: Vec<str>) -> Command {
-    if args.is_empty() {
-        return .Help
+    parse_cli(args).command
+}
+
+pub fn parse_cli(args: Vec<str>) -> ParsedCli {
+    let format: OutputFormat = .Text
+    let cmd_str = ""
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if a == "--json" {
+            format = .Json
+        } else if cmd_str.is_empty() {
+            cmd_str = a
+        }
     }
-    let first = args[0].clone()
-    if first == "--version" || first == "-V" || first == "version" {
-        .Version
-    } else if first == "--help" || first == "-h" || first == "help" {
+    let command: Command = if cmd_str.is_empty() || cmd_str == "--help" || cmd_str == "-h" || cmd_str == "help" {
         .Help
-    } else if first == "check-config" {
+    } else if cmd_str == "--version" || cmd_str == "-V" || cmd_str == "version" {
+        .Version
+    } else if cmd_str == "check-config" {
         .CheckConfig
-    } else if first == "serve" {
+    } else if cmd_str == "serve" {
         .Serve
-    } else if first == "web" {
+    } else if cmd_str == "web" {
         .Web
-    } else if first == "mcp" {
+    } else if cmd_str == "mcp" {
         .Mcp
-    } else if first == "query" {
-        .Query
-    } else if first == "uptime" {
-        .Uptime
-    } else if first == "errors" {
-        .Errors
-    } else if first == "services" {
+    } else if cmd_str == "logs" {
+        .Logs
+    } else if cmd_str == "spans" {
+        .Spans
+    } else if cmd_str == "metrics" {
+        .Metrics
+    } else if cmd_str == "services" {
         .Services
-    } else if first == "deploys" {
+    } else if cmd_str == "service" {
+        .Service
+    } else if cmd_str == "patterns" {
+        .Patterns
+    } else if cmd_str == "errors" {
+        .Errors
+    } else if cmd_str == "deploys" {
         .Deploys
-    } else if first == "slo" {
+    } else if cmd_str == "uptime" {
+        .Uptime
+    } else if cmd_str == "slo" {
         .Slo
-    } else if first == "export" {
+    } else if cmd_str == "export" {
         .Export
+    } else if cmd_str == "query" {
+        .Query
     } else {
         .Help
     }
+    ParsedCli { command: command, format: format }
+}
+
+/// Strips terminal control characters (C0/C1, ESC) and Unicode BiDi override codepoints
+/// before rendering untrusted telemetry strings in text mode.
+pub fn sanitize_terminal_text(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let chars = input.chars()
+    loop {
+        match chars.next() {
+            .None => break
+            .Some(ch) => {
+                let cp: u32 = ch
+                let is_ctrl = (cp < 0x20 && cp != 0x09 && cp != 0x0a)
+                    || (cp >= 0x7f && cp <= 0x9f)
+                let is_bidi = (cp >= 0x202a && cp <= 0x202e)
+                    || (cp >= 0x2066 && cp <= 0x2069)
+                    || cp == 0x200e
+                    || cp == 0x200f
+                if !is_ctrl && !is_bidi {
+                    if cp < 0x80 {
+                        out.push_byte(cp.to_u8())
+                    } else if cp < 0x800 {
+                        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    } else if cp < 0x10000 {
+                        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+                        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    } else {
+                        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+                        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+                        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    }
+                }
+            }
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Wraps CLI JSON output with explicit truncation / partial-result metadata.
+pub fn format_cli_result_json(data_json: str, truncated: bool, partial: bool) -> str {
+    let t_str = if truncated { "true" } else { "false" }
+    let p_str = if partial { "true" } else { "false" }
+    "{\"truncated\":${t_str},\"partial\":${p_str},\"data\":${data_json}}"
 }
 
 priv fn self_check_defaults() -> bool {
@@ -96,19 +177,31 @@ priv fn self_check_defaults() -> bool {
 }
 
 pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let cmd = parse_command(std.os.args())
+    let parsed = parse_cli(std.os.args())
     try {
-        match cmd {
+        match parsed.command {
             .Version => {
-                std.sys.Stdio.write_out("${crimson.name()} ${crimson.version()}\n")?
+                if parsed.format == .Json {
+                    std.sys.Stdio.write_out("{\"name\":\"${crimson.name()}\",\"version\":\"${crimson.version()}\"}\n")?
+                } else {
+                    std.sys.Stdio.write_out("${crimson.name()} ${crimson.version()}\n")?
+                }
                 0u8
             }
             .CheckConfig => {
                 if self_check_defaults() {
-                    std.sys.Stdio.write_out("ok: default configuration and invariants valid\n")?
+                    if parsed.format == .Json {
+                        std.sys.Stdio.write_out("{\"ok\":true}\n")?
+                    } else {
+                        std.sys.Stdio.write_out("ok: default configuration and invariants valid\n")?
+                    }
                     0u8
                 } else {
-                    std.sys.Stdio.write_out("error: default configuration validation failed\n")?
+                    if parsed.format == .Json {
+                        std.sys.Stdio.write_out("{\"ok\":false}\n")?
+                    } else {
+                        std.sys.Stdio.write_out("error: default configuration validation failed\n")?
+                    }
                     1u8
                 }
             }
@@ -117,12 +210,18 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                     "${crimson.name()} ${crimson.version()} — Turso-backed observability engine\n"
                 )?
                 std.sys.Stdio.write_out(
-                    "usage: crimson <serve|web|mcp|query|uptime|errors|services|deploys|slo|export|check-config|version>\n"
+                    "usage: crimson [--json] <serve|web|mcp|logs|spans|metrics|services|service|patterns|errors|deploys|uptime|slo|export|check-config|version>\n"
                 )?
                 0u8
             }
             _ => {
-                std.sys.Stdio.write_out("subcommand planned — see plan.md for implementation phases\n")?
+                let msg = sanitize_terminal_text("subcommand registered — wire runtime store in Phase 8")
+                if parsed.format == .Json {
+                    let payload = format_cli_result_json("null", false, true)
+                    std.sys.Stdio.write_out("${payload}\n")?
+                } else {
+                    std.sys.Stdio.write_out("${msg}\n")?
+                }
                 0u8
             }
         }
@@ -136,4 +235,18 @@ test "parse_command recognizes subcommands" {
     assert parse_command(["--version"]) == .Version
     assert parse_command(["check-config"]) == .CheckConfig
     assert parse_command(["serve"]) == .Serve
+    assert parse_command(["logs"]) == .Logs
+    assert parse_command(["patterns"]) == .Patterns
+    let parsed = parse_cli(["--json", "services"])
+    assert parsed.command == .Services
+    assert parsed.format == .Json
+}
+
+test "sanitize_terminal_text strips ANSI escapes and BiDi overrides" {
+    let dirty = "ok\u{001b}[31mred\u{202e}spoof"
+    let clean = sanitize_terminal_text(dirty)
+    assert !clean.contains("\u{001b}")
+    assert !clean.contains("\u{202e}")
+    assert clean.contains("ok")
+    assert clean.contains("red")
 }
