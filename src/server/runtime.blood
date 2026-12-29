@@ -10,6 +10,7 @@ priv const SHARD_INBOX_CAP: u64 = 256
 priv const SHARD_BUF_POOL_MAX: u64 = 16
 priv const SHARD_BUF_KEEP_BYTES: u64 = 65_536
 priv const ACCEPTOR_LISTENER_TOKEN: u64 = 1
+priv const ACCEPTOR_GRPC_TOKEN: u64 = 2
 priv const SHARD_TOKEN_BASE: u64 = 2
 
 /// Live runtime options shared by `crimson serve` and `crimson web`.
@@ -1122,6 +1123,26 @@ priv fn try_serve_crimson_uring(
     }
 }
 
+priv fn parse_bind_addr(host: str, port: u16) -> (std.sys.SocketAddr, Option<u32>, bool) fails { crimson.core.Error } {
+    let trimmed = host.trim()
+    let unbracketed = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+        trimmed[1..(trimmed.len() - 1)].clone()
+    } else if trimmed == "localhost" {
+        "127.0.0.1"
+    } else {
+        trimmed.clone()
+    }
+    let sa = std.sys.SocketAddr.parse_ip(unbracketed, port) catch {
+        std.Malformed { .. } => fail crimson.core.Error.invalid_config("invalid bind host literal '${host}'")
+    }
+    if unbracketed.contains(":") {
+        (sa, .None, true)
+    } else {
+        let v4 = parse_ipv4_host_u32(unbracketed)?
+        (sa, .Some(v4), false)
+    }
+}
+
 priv fn parse_ipv4_host_u32(host: str) -> u32 fails { crimson.core.Error } {
     let h = host.trim()
     if h == "localhost" {
@@ -1385,6 +1406,9 @@ priv struct InboxSlot {
     priv conn: http.Conn
     priv watched: http.Interest
     priv shut: bool
+    priv is_http1: bool
+    priv grpc: Vec<GrpcH2Session>
+    priv grpc_sent: u64
 }
 
 priv linear struct InboxShardSpec {
@@ -1434,6 +1458,9 @@ priv fn close_inbox_slot(
         conn: http.Conn.open(cfg, 0)
         watched: .Nothing
         shut: true
+        is_http1: false
+        grpc: []
+        grpc_sent: 0
     }
     timers.set(slot_idx, .None)
     closed.push(slot_idx)
@@ -1454,9 +1481,40 @@ priv fn settle_inbox_slot(
     cfg: http.Config,
 ) needs { std.sys.Net, std.sys.Poll } {
     let .Some(raw_fd) = slots[slot_idx].fd else { return }
+    let is_grpc = !slots[slot_idx].grpc.is_empty()
     let phase = slots[slot_idx].conn.phase()
-    if phase is .Closed {
+    if !is_grpc && phase is .Closed {
         close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
+        return
+    }
+    if is_grpc {
+        let tx_pending = slots[slot_idx].conn.tx.len() > slots[slot_idx].grpc_sent
+        if !slots[slot_idx].grpc[0].alive && !tx_pending {
+            close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
+            return
+        }
+        let want_g: http.Interest = if tx_pending { .Write } else { .Read }
+        if want_g != slots[slot_idx].watched {
+            let bits = std.sys.Interest.of(if want_g is .Write { .Writable } else { .Readable })
+            let tok = std.sys.Token { raw: SHARD_TOKEN_BASE + slot_idx }
+            let is_first = slots[slot_idx].watched is .Nothing
+            let ok = try {
+                if is_first {
+                    std.sys.Poll.register(mut poll, raw_fd, tok, bits)?
+                } else {
+                    std.sys.Poll.modify(mut poll, raw_fd, tok, bits)?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ok {
+                close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
+                return
+            }
+            slots[slot_idx].watched = want_g
+        }
+        timers.set(slot_idx, .None)
         return
     }
     if phase is .Closing { .. } && !slots[slot_idx].shut {
@@ -1495,6 +1553,43 @@ priv fn drive_inbox_slot(
     now: http.Now,
 ) needs { std.sys.Net } {
     let .Some(raw_fd) = slots[slot_idx].fd else { return }
+    if !slots[slot_idx].grpc.is_empty() {
+        let reads: u64 = 0
+        loop {
+            if slots[slot_idx].conn.tx.len() > slots[slot_idx].grpc_sent {
+                match shard_write_some(raw_fd, slots[slot_idx].conn.tx, slots[slot_idx].grpc_sent) {
+                    .Moved { n } => {
+                        slots[slot_idx].grpc_sent += n
+                        if slots[slot_idx].grpc_sent >= slots[slot_idx].conn.tx.len() {
+                            slots[slot_idx].conn.tx.clear()
+                            slots[slot_idx].grpc_sent = 0
+                        }
+                    }
+                    .Blocked => break
+                    .Ended | .Failed => {
+                        slots[slot_idx].grpc[0].alive = false
+                        break
+                    }
+                }
+                continue
+            }
+            if !slots[slot_idx].grpc[0].alive || reads >= SHARD_READS_PER_TURN {
+                break
+            }
+            reads += 1
+            match shard_read_some(raw_fd, mut slots[slot_idx].conn.rx) {
+                .Moved { .. } => {
+                    slots[slot_idx].grpc[0].feed(mut slots[slot_idx].conn.rx, mut slots[slot_idx].conn.tx, mut handler)
+                }
+                .Blocked => break
+                .Ended | .Failed => {
+                    slots[slot_idx].grpc[0].alive = false
+                    break
+                }
+            }
+        }
+        return
+    }
     let reads: u64 = 0
     loop {
         match http.interest(slots[slot_idx].conn) {
@@ -1508,6 +1603,22 @@ priv fn drive_inbox_slot(
                     .Moved { .. } => {
                         if slots[slot_idx].conn.phase() is .Closing { .. } {
                             slots[slot_idx].conn.rx.clear()
+                        } else if !slots[slot_idx].is_http1 {
+                            match is_h2_preface_prefix(slots[slot_idx].conn.rx.view_of()) {
+                                .Some(true) => {
+                                    let sess = GrpcH2Session.open(cfg.max_body, cfg.max_body * 4, mut slots[slot_idx].conn.tx)
+                                    slots[slot_idx].grpc.push(move sess)
+                                    slots[slot_idx].grpc_sent = 0
+                                    slots[slot_idx].grpc[0].feed(mut slots[slot_idx].conn.rx, mut slots[slot_idx].conn.tx, mut handler)
+                                    drive_inbox_slot(mut slots, slot_idx, mut handler, cfg, now)
+                                    return
+                                }
+                                .None => {}
+                                .Some(false) => {
+                                    slots[slot_idx].is_http1 = true
+                                    http.received_with<CrimsonHandler>(mut slots[slot_idx].conn, mut handler, cfg, now)
+                                }
+                            }
                         } else {
                             http.received_with<CrimsonHandler>(mut slots[slot_idx].conn, mut handler, cfg, now)
                         }
@@ -1617,6 +1728,9 @@ priv fn run_inbox_shard_loop(
                         conn: move conn
                         watched: .Nothing
                         shut: false
+                        is_http1: false
+                        grpc: []
+                        grpc_sent: 0
                     }
                     if slot_idx == slots.len() {
                         slots.push(move entry)
@@ -1668,11 +1782,12 @@ priv fn spawn_inbox_workers(
     specs: std.sync.Channel<InboxShardSpec>,
     stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
     acceptor_fd: i32,
+    grpc_fd: i32,
     inboxes: Vec<std.sync.Sink<i32>>,
     wakers: Vec<std.sys.Waker>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     if remaining == 0 {
-        run_acceptor_loop(acceptor_fd, inboxes, wakers, stop_flag)?
+        run_acceptor_loop(acceptor_fd, grpc_fd, inboxes, wakers, stop_flag)?
         return
     }
     scope {
@@ -1681,7 +1796,7 @@ priv fn spawn_inbox_workers(
                 run_inbox_shard_loop(move spec, stop_flag)
             }
         }
-        let acc_res = try spawn_inbox_workers(remaining - 1, specs, stop_flag, acceptor_fd, inboxes, wakers)
+        let acc_res = try spawn_inbox_workers(remaining - 1, specs, stop_flag, acceptor_fd, grpc_fd, inboxes, wakers)
         stop_flag.value.store(true, .Release)
         for wi in 0..wakers.len() {
             wakers[wi].wake()
@@ -1691,8 +1806,44 @@ priv fn spawn_inbox_workers(
     }
 }
 
+priv fn drain_accept_to_inboxes(
+    raw_listener: i32,
+    inboxes: Vec<std.sync.Sink<i32>>,
+    wakers: Vec<std.sys.Waker>,
+    mut rr: u64,
+) needs { std.sys.Net } {
+    let shard_count = inboxes.len()
+    let listener_fd = std.os.from_raw(raw_listener)
+    let accepted_any = true
+    while accepted_any {
+        match try std.sys.Net.accept_nonblocking(listener_fd) {
+            .Ok(conn_fd) => {
+                let raw = std.os.into_raw(move conn_fd)
+                let delivered = for attempt in 0..shard_count {
+                    let target = (rr + attempt) % shard_count
+                    if inboxes[target].try_send(raw).is_ok() {
+                        wakers[target].wake()
+                        rr = (target + 1) % shard_count
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !delivered {
+                    shard_close_fd(raw)
+                }
+            }
+            .Err(_) => {
+                accepted_any = false
+            }
+        }
+    }
+    let _ = std.os.into_raw(move listener_fd)
+}
+
 priv fn run_acceptor_loop(
     listener_raw: i32,
+    grpc_raw: i32,
     inboxes: Vec<std.sync.Sink<i32>>,
     wakers: Vec<std.sys.Waker>,
     stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
@@ -1700,9 +1851,15 @@ priv fn run_acceptor_loop(
     let poll = std.sys.Poll.open()?
     defer {
         std.sys.Poll.deregister(mut poll, listener_raw) ?? ()
+        if grpc_raw >= 0 {
+            std.sys.Poll.deregister(mut poll, grpc_raw) ?? ()
+        }
         std.sys.Poll.close(mut poll) ?? ()
     }
     std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: ACCEPTOR_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    if grpc_raw >= 0 {
+        std.sys.Poll.register(mut poll, grpc_raw, std.sys.Token { raw: ACCEPTOR_GRPC_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
     let sig_opt: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([.Int, .Term]) {
         .Ok(w) => .Some(w)
         .Err(_) => .None
@@ -1714,7 +1871,6 @@ priv fn run_acceptor_loop(
         }
     }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
-    let shard_count = inboxes.len()
     let rr: u64 = 0
 
     loop {
@@ -1742,33 +1898,10 @@ priv fn run_acceptor_loop(
         if stop_flag.value.load(.Acquire) {
             break
         }
-        // Drain all pending connections on the listening socket and distribute round-robin.
-        let listener_fd = std.os.from_raw(listener_raw)
-        let accepted_any = true
-        while accepted_any {
-            match try std.sys.Net.accept_nonblocking(listener_fd) {
-                .Ok(conn_fd) => {
-                    let raw = std.os.into_raw(move conn_fd)
-                    let delivered = for attempt in 0..shard_count {
-                        let target = (rr + attempt) % shard_count
-                        if inboxes[target].try_send(raw).is_ok() {
-                            wakers[target].wake()
-                            rr = (target + 1) % shard_count
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    if !delivered {
-                        shard_close_fd(raw)
-                    }
-                }
-                .Err(_) => {
-                    accepted_any = false
-                }
-            }
+        drain_accept_to_inboxes(listener_raw, inboxes, wakers, mut rr)
+        if grpc_raw >= 0 {
+            drain_accept_to_inboxes(grpc_raw, inboxes, wakers, mut rr)
         }
-        let _ = std.os.into_raw(move listener_fd)
     }
     stop_flag.value.store(true, .Release)
     for wi in 0..wakers.len() {
@@ -1855,7 +1988,9 @@ priv fn spawn_reuseport_workers(
 }
 
 priv fn run_http_listener_loop(
-    addr: u32,
+    bind_sa: std.sys.SocketAddr,
+    addr_v4_opt: Option<u32>,
+    grpc_sa_opt: Option<std.sys.SocketAddr>,
     srv_port: u16,
     desired_shards: u64,
     srv_max_body: u64,
@@ -1870,8 +2005,12 @@ priv fn run_http_listener_loop(
         write_ms: 30000
     }
     let per_shard_conns = std.num.max<u64>(16, (srv_max_conns + desired_shards - 1) / desired_shards)
+    let use_unified_inbox = grpc_sa_opt.is_some() || addr_v4_opt.is_none()
 
-    if desired_shards <= 1 {
+    if !use_unified_inbox && desired_shards <= 1 {
+        let .Some(addr) = addr_v4_opt else {
+            fail crimson.core.Error.invalid_config("internal: missing IPv4 address")
+        }
         let handler = prebuilt.recv() catch {
             std.sync.ChannelClosed => fail crimson.core.Error.transport("missing prebuilt HTTP handler")
         }
@@ -1908,8 +2047,12 @@ priv fn run_http_listener_loop(
         return
     }
 
-    // Prefer kernel SO_REUSEPORT sharding (Linux/macOS) when supported.
-    let sharded_opt: Option<http.ListenerShards> = match try http.listen_shards(addr, srv_port, desired_shards) {
+    // Prefer kernel SO_REUSEPORT sharding (Linux/macOS, IPv4, HTTP-only) when supported.
+    if !use_unified_inbox {
+        let .Some(addr) = addr_v4_opt else {
+            fail crimson.core.Error.invalid_config("internal: missing IPv4 address")
+        }
+        let sharded_opt: Option<http.ListenerShards> = match try http.listen_shards(addr, srv_port, desired_shards) {
         .Ok(ls) => .Some(ls)
         .Err(_) => .None
     }
@@ -1982,18 +2125,39 @@ priv fn run_http_listener_loop(
             w.release()
         }
         return
+        }
     }
 
-    // Portable multi-core fallback (Windows / platforms without SO_REUSEPORT):
-    // single non-blocking acceptor distributing connections round-robin to N independent shard workers.
-    let listener = http.listen_on(addr, srv_port) catch {
-        e => fail crimson.core.Error.transport("failed to bind port ${std.text.show(srv_port)}: ${std.text.show(e)}")
+    // Unified IPv4/IPv6 + HTTP/1.1 & OTLP/gRPC (h2c) multi-core inbox-sharded server.
+    let listener = std.sys.Net.listen(bind_sa, std.sys.ListenOptions { backlog: 1024 }) catch {
+        e => fail crimson.core.Error.transport("failed to bind HTTP port ${std.text.show(srv_port)}: ${std.text.show(e)}")
     }
     defer {
-        let _ = try std.sys.Fs.close(move listener)
+        std.sys.Net.close_quiet(move listener)
     }
     std.sys.Net.set_nonblocking(listener, true) catch {
         e => fail crimson.core.Error.transport("failed to set non-blocking listener: ${std.text.show(e)}")
+    }
+    let grpc_raw: i32 = -1
+    let grpc_listener_opt: Option<std.os.Fd> = match grpc_sa_opt {
+        .Some(gsa) => {
+            let gl = std.sys.Net.listen(gsa, std.sys.ListenOptions { backlog: 1024 }) catch {
+                e => fail crimson.core.Error.transport("failed to bind gRPC port: ${std.text.show(e)}")
+            }
+            if (try std.sys.Net.set_nonblocking(gl, true)).is_err() {
+                std.sys.Net.close_quiet(move gl)
+                fail crimson.core.Error.transport("failed to set non-blocking gRPC listener")
+            }
+            grpc_raw = gl.borrow().raw_fd()
+            .Some(move gl)
+        }
+        .None => .None
+    }
+    defer {
+        match move grpc_listener_opt {
+            .Some(gl) => std.sys.Net.close_quiet(move gl)
+            .None => {}
+        }
     }
 
     let specs = std.sync.Channel.new<InboxShardSpec>(desired_shards)
@@ -2053,7 +2217,7 @@ priv fn run_http_listener_loop(
     }
 
     let listener_raw = listener.borrow().raw_fd()
-    let acc_res = try spawn_inbox_workers(built, specs, stop_flag, listener_raw, inboxes, wakers)
+    let acc_res = try spawn_inbox_workers(built, specs, stop_flag, listener_raw, grpc_raw, inboxes, wakers)
     std.sync.Channel.close_drain(move specs) { move sp => release_inbox_spec(move sp) }
     for sx in move inboxes {
         std.sync.Sink.release(move sx)
@@ -2095,18 +2259,34 @@ pub fn run_http_server(
         .Err(_) => 0
     }
 
-    let addr = match try parse_ipv4_host_u32(options.host) {
-        .Ok(a) => a
+    let parsed_bind = match try parse_bind_addr(options.host, options.port) {
+        .Ok(b) => b
         .Err(e) => {
             crimson.db.sqlite.SqliteDriver.close(move db)
             fail e
         }
     }
+    let bind_sa = parsed_bind.0
+    let addr_v4_opt = parsed_bind.1
+    let is_v6 = parsed_bind.2
+    let grpc_sa_opt: Option<std.sys.SocketAddr> = if options.grpc_port > 0 {
+        match try parse_bind_addr(options.host, options.grpc_port) {
+            .Ok(gb) => .Some(gb.0)
+            .Err(e) => {
+                crimson.db.sqlite.SqliteDriver.close(move db)
+                fail e
+            }
+        }
+    } else {
+        .None
+    }
     let auto_shards = std.num.clamp(std.tasks.Tasks.width(), 1u64, 16u64)
     let desired_shards = if options.shards == 0 { auto_shards } else { std.num.clamp(options.shards, 1u64, 16u64) }
     let mode_label = if options.read_only { "web" } else { "serve" }
+    let display_host = if is_v6 { "[${options.host}]" } else { options.host }
+    let grpc_note = if options.grpc_port > 0 { ", grpc: :${std.text.show(options.grpc_port)}" } else { "" }
     std.sys.Stdio.write_out(
-        "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: bsqlite ${engine_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(init_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)})\n"
+        "crimson ${mode_label} listening on http://${display_host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: bsqlite ${engine_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(init_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)}${grpc_note})\n"
     ) catch {
         std.sys.IoError { .. } => {}
     }
@@ -2196,7 +2376,9 @@ pub fn run_http_server(
     let server_res: Result<(), crimson.core.Error> = scope {
         let srv_task = fork {
             run_http_listener_loop(
-                addr,
+                bind_sa,
+                addr_v4_opt,
+                grpc_sa_opt,
                 srv_port,
                 desired_shards,
                 srv_max_body,

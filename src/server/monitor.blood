@@ -186,6 +186,21 @@ pub fn MonitorState.evaluate_alert_rule(
     false
 }
 
+/// Formats a concise probe error message, explicitly calling out TLS 1.3-only limitations
+/// when a target negotiates TLS 1.2 or older.
+pub fn format_probe_client_error(err: http.ClientError) -> str {
+    match err {
+        .Request { kind: .Tls { kind: tk, .. }, .. } => match tk {
+            .Expired => "TLS certificate expired"
+            .HostnameMismatch => "TLS certificate hostname mismatch"
+            .UnknownCa | .BadCert => "TLS certificate not trusted"
+            .Closed => "TLS connection closed during handshake"
+            _ => "TLS handshake failed (pure-Blood client supports TLS 1.3 only)"
+        }
+        _ => err.describe()
+    }
+}
+
 /// Executes one live HTTP/HTTPS uptime probe with fail-closed SSRF protection and strict timeouts.
 pub fn run_http_probe_once(
     check_id: str,
@@ -247,7 +262,7 @@ pub fn run_http_probe_once(
             ok: false
             status: 0
             latency_ms: latency
-            detail: err.describe()
+            detail: format_probe_client_error(err)
         }
     }
 }

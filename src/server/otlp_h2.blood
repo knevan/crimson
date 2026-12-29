@@ -1,0 +1,538 @@
+namespace crimson.server
+
+priv const GRPC_FRAME_PREFIX_LEN: u64 = 5
+priv const GRPC_MAX_STREAMS_PER_CONN: u32 = 32
+priv const GRPC_STREAM_WINDOW: u32 = 262_144
+priv const GRPC_CONN_WINDOW: u32 = 1_048_576
+
+/// In-flight gRPC unary request stream on an HTTP/2 (`h2c`) connection.
+pub struct GrpcH2Stream {
+    pub id: u32
+    pub signal: crimson.core.SignalKind
+    pub gzip: bool
+    pub prefix: Vec<u8>
+    pub body: std.bytes.Bytes
+    pub aborted: bool
+}
+
+/// Pure-Blood OTLP/gRPC over HTTP/2 (`h2c`) session backed directly by `http.H2Conn`.
+/// Runs directly inside Crimson's existing `Poll` event loop shards — no `grpc` reactor
+/// global state, no extra thread pools, and full access to `persist_batch` (redaction,
+/// `batch_rollups`, `trace_index`, and Roaring64 `token_index`).
+pub struct GrpcH2Session {
+    pub h2: http.H2Conn
+    pub streams: Vec<GrpcH2Stream>
+    pub alive: bool
+    pub max_body_bytes: u64
+    pub max_decompressed_bytes: u64
+}
+
+/// Checks whether `rx` starts with the HTTP/2 connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
+/// Returns `.None` while fewer than 24 bytes have arrived so the caller can wait cleanly.
+pub fn is_h2_preface_prefix(rx: [u8]) -> Option<bool> {
+    let preface = std.bytes.of_str(http.H2_PREFACE)
+    let plen = preface.len()
+    let n = std.num.min<u64>(rx.len(), plen)
+    if n == 0 {
+        return .None
+    }
+    for i in 0..n {
+        if rx[i] != preface[i] {
+            return .Some(false)
+        }
+    }
+    if n < plen { .None } else { .Some(true) }
+}
+
+pub fn GrpcH2Session.open(
+    max_body_bytes: u64,
+    max_decompressed_bytes: u64,
+    mut tx: std.bytes.Bytes,
+) -> GrpcH2Session {
+    let cfg = http.H2Config {
+        mode: .Streaming
+        max_streams: GRPC_MAX_STREAMS_PER_CONN
+        max_body: max_body_bytes + GRPC_FRAME_PREFIX_LEN
+        max_buffered: std.num.max<u64>(max_body_bytes * 2, 1_048_576)
+        initial_stream_window: GRPC_STREAM_WINDOW
+        connection_window: GRPC_CONN_WINDOW
+    }
+    let h2 = http.H2Conn.open(.Server, cfg, mut tx)
+    GrpcH2Session {
+        h2: move h2
+        streams: []
+        alive: true
+        max_body_bytes: max_body_bytes
+        max_decompressed_bytes: max_decompressed_bytes
+    }
+}
+
+/// Emits an HTTP/2 `GOAWAY` frame to drain open streams gracefully.
+pub fn GrpcH2Session.begin_goaway(mut s: GrpcH2Session, mut tx: std.bytes.Bytes) {
+    s.h2.drain(mut tx)
+}
+
+priv fn find_h2_header(headers: [http.H2Field], name: str) -> [u8] from { headers } {
+    for i in 0..headers.len() {
+        if headers[i].named(name) {
+            return headers[i].value.view_of()
+        }
+    }
+    b""
+}
+
+priv fn grpc_find_stream(s: GrpcH2Session, id: u32) -> Option<u64> {
+    for i in 0..s.streams.len() {
+        if s.streams[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn grpc_note_h2_err(mut s: GrpcH2Session, err: http.H2Error) {
+    if err.stream == 0 {
+        s.alive = false
+    } else {
+        grpc_remove_stream(mut s, err.stream)
+    }
+}
+
+priv fn grpc_remove_stream(mut s: GrpcH2Session, id: u32) {
+    let .Some(i) = grpc_find_stream(s, id) else { return }
+    if (try s.streams.remove(i)).is_err() {
+        return
+    }
+}
+
+priv fn grpc_send_status(mut s: GrpcH2Session, id: u32, code_str: str, message: str, mut tx: std.bytes.Bytes) {
+    let trailers: Vec<http.H2Field> = [
+        http.H2Field.new(b":status", b"200")
+        http.H2Field.new(b"content-type", b"application/grpc")
+        http.H2Field.new(b"grpc-status", std.bytes.of_str(code_str).view_of())
+        http.H2Field.new(b"grpc-message", std.bytes.of_str(message).view_of())
+    ]
+    match try s.h2.send_headers(id, move trailers, true, mut tx) {
+        .Ok(()) => {}
+        .Err(err) => grpc_note_h2_err(mut s, err)
+    }
+}
+
+priv fn grpc_send_ok(mut s: GrpcH2Session, id: u32, mut tx: std.bytes.Bytes) {
+    let fast_ok = try s.h2.send_grpc_ok(id, [], mut tx)
+    match fast_ok {
+        .Ok(true) => {}
+        _ => {
+            let hdrs: Vec<http.H2Field> = [
+                http.H2Field.new(b":status", b"200")
+                http.H2Field.new(b"content-type", b"application/grpc")
+            ]
+            match try s.h2.send_headers(id, move hdrs, false, mut tx) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    grpc_note_h2_err(mut s, err)
+                    return
+                }
+            }
+            let env: [u8; 5] = [0u8, 0, 0, 0, 0]
+            match try s.h2.send_data(id, env, false, mut tx) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    grpc_note_h2_err(mut s, err)
+                    return
+                }
+            }
+            let trailers: Vec<http.H2Field> = [
+                http.H2Field.new(b"grpc-status", b"0")
+            ]
+            match try s.h2.send_trailers(id, move trailers, mut tx) {
+                .Ok(()) => {}
+                .Err(err) => grpc_note_h2_err(mut s, err)
+            }
+        }
+    }
+}
+
+priv fn grpc_frame_declared_len(prefix: [u8]) -> u64 {
+    if prefix.len() < GRPC_FRAME_PREFIX_LEN {
+        return 0
+    }
+    (prefix[1].to_u64() << 24)
+        | (prefix[2].to_u64() << 16)
+        | (prefix[3].to_u64() << 8)
+        | prefix[4].to_u64()
+}
+
+priv fn grpc_on_headers(
+    mut s: GrpcH2Session,
+    id: u32,
+    headers: Vec<http.H2Field>,
+    end_stream: bool,
+    mut h: CrimsonHandler,
+    mut tx: std.bytes.Bytes,
+) {
+    let hview = headers.view_of()
+    let method = find_h2_header(hview, ":method")
+    if !std.bytes.eq(method, b"POST") {
+        match try s.h2.send_headers(id, [http.H2Field.new(b":status", b"405")], true, mut tx) {
+            .Ok(()) => {}
+            .Err(err) => grpc_note_h2_err(mut s, err)
+        }
+        return
+    }
+    let ct_raw = find_h2_header(hview, "content-type")
+    if !http.h2.grpc_content_type(ct_raw, .AllowBaseSemiOws).is_grpc() {
+        match try s.h2.send_headers(id, [http.H2Field.new(b":status", b"415")], true, mut tx) {
+            .Ok(()) => {}
+            .Err(err) => grpc_note_h2_err(mut s, err)
+        }
+        return
+    }
+    let path_bytes = find_h2_header(hview, ":path")
+    let path_str = match try std.text.from_utf8_slice(path_bytes) {
+        .Ok(p) => p
+        .Err(_) => {
+            grpc_send_status(mut s, id, "3", "invalid method path encoding", mut tx)
+            return
+        }
+    }
+    let .Some(signal) = crimson.pipeline.route_otlp_grpc_method(path_str) else {
+        grpc_send_status(mut s, id, "12", "unknown OTLP gRPC method", mut tx)
+        return
+    }
+    if h.read_only {
+        grpc_send_status(mut s, id, "14", "server is in read-only mode", mut tx)
+        return
+    }
+    if h.auth.expected_key_sha256.is_some() {
+        let auth_raw = find_h2_header(hview, "authorization")
+        let auth_opt: Option<str> = if auth_raw.is_empty() {
+            .None
+        } else {
+            match try std.text.from_utf8_slice(auth_raw) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+        }
+        if (try crimson.pipeline.verify_ingest_auth(h.auth, auth_opt)).is_err() {
+            h.stats.rejected_401 += 1
+            grpc_send_status(mut s, id, "16", "unauthorized", mut tx)
+            return
+        }
+    }
+    let enc_raw = find_h2_header(hview, "grpc-encoding")
+    let gzip = match http.h2.grpc_encoding(enc_raw) {
+        .Identity => false
+        .Gzip => true
+        .Unsupported => {
+            if enc_raw.is_empty() {
+                false
+            } else {
+                grpc_send_status(mut s, id, "12", "unsupported grpc-encoding", mut tx)
+                return
+            }
+        }
+    }
+    if s.streams.len() >= GRPC_MAX_STREAMS_PER_CONN.to_u64() {
+        grpc_send_status(mut s, id, "8", "max concurrent streams exceeded", mut tx)
+        return
+    }
+    s.streams.push(GrpcH2Stream {
+        id: id
+        signal: signal
+        gzip: gzip
+        prefix: []
+        body: std.bytes.Bytes.new()
+        aborted: false
+    })
+    if end_stream {
+        grpc_on_finish(mut s, id, mut h, mut tx)
+    }
+}
+
+priv fn grpc_on_data(
+    mut s: GrpcH2Session,
+    id: u32,
+    bytes: [u8],
+    end_stream: bool,
+    mut h: CrimsonHandler,
+    mut tx: std.bytes.Bytes,
+) {
+    if bytes.len() > 0 {
+        match try s.h2.release_stream_capacity(id, bytes.len(), mut tx) {
+            .Ok(()) => {}
+            .Err(err) => {
+                grpc_note_h2_err(mut s, err)
+                return
+            }
+        }
+    }
+    let .Some(idx) = grpc_find_stream(s, id) else { return }
+    if s.streams[idx].aborted {
+        if end_stream {
+            grpc_remove_stream(mut s, id)
+        }
+        return
+    }
+    let off: u64 = 0
+    while off < bytes.len() && s.streams[idx].prefix.len() < GRPC_FRAME_PREFIX_LEN {
+        s.streams[idx].prefix.push(bytes[off])
+        off += 1
+    }
+    let rem = bytes[off..bytes.len()]
+    let declared = grpc_frame_declared_len(s.streams[idx].prefix.view_of())
+    if declared > s.max_body_bytes || s.streams[idx].body.len() + rem.len() > s.max_body_bytes {
+        s.streams[idx].aborted = true
+        s.streams[idx].body.clear()
+        h.stats.rejected_413 += 1
+        grpc_send_status(mut s, id, "8", "gRPC message exceeds max_body_bytes", mut tx)
+        grpc_remove_stream(mut s, id)
+        return
+    }
+    if rem.len() > 0 {
+        s.streams[idx].body.push_bytes(rem)
+    }
+    if end_stream {
+        grpc_on_finish(mut s, id, mut h, mut tx)
+    }
+}
+
+priv fn grpc_on_finish(
+    mut s: GrpcH2Session,
+    id: u32,
+    mut h: CrimsonHandler,
+    mut tx: std.bytes.Bytes,
+) {
+    let .Some(idx) = grpc_find_stream(s, id) else { return }
+    let stream = match try s.streams.remove(idx) {
+        .Ok(st) => st
+        .Err(_) => return
+    }
+    if stream.aborted {
+        return
+    }
+    let pref = stream.prefix.view_of()
+    let raw = stream.body.view_of()
+    if pref.len() < GRPC_FRAME_PREFIX_LEN || pref[0] > 1u8 || grpc_frame_declared_len(pref) != raw.len() {
+        h.stats.rejected_400 += 1
+        grpc_send_status(mut s, id, "3", "malformed gRPC length-prefixed frame", mut tx)
+        return
+    }
+    let compressed = pref[0] == 1u8
+    if compressed && !stream.gzip {
+        h.stats.rejected_400 += 1
+        grpc_send_status(mut s, id, "3", "compressed frame without grpc-encoding: gzip", mut tx)
+        return
+    }
+    h.scratch.decoded_body.clear()
+    let decoded_len: u64 = if compressed {
+        match try std.compress.gzip.decompress_into(raw, s.max_decompressed_bytes, mut h.scratch.decoded_body) {
+            .Ok(n) => n
+            .Err(_) => {
+                h.stats.rejected_400 += 1
+                grpc_send_status(mut s, id, "3", "invalid gzip gRPC payload", mut tx)
+                return
+            }
+        }
+    } else {
+        if raw.len() > s.max_decompressed_bytes {
+            h.stats.rejected_413 += 1
+            grpc_send_status(mut s, id, "8", "gRPC payload exceeds limit", mut tx)
+            return
+        }
+        let tmp = std.mem.take(mut h.scratch.decoded_body)
+        let b = std.bytes.Bytes.from_vec(move tmp)
+        b.push_bytes(raw)
+        h.scratch.decoded_body = b.into_vec()
+        raw.len()
+    }
+    let mut_slice = h.scratch.decoded_body.items.slice_mut(0, decoded_len)
+    if (try crimson.pipeline.validate_and_redact_otlp_protobuf(stream.signal, mut mut_slice, s.max_decompressed_bytes, h.redact)).is_err() {
+        h.stats.rejected_400 += 1
+        grpc_send_status(mut s, id, "3", "malformed OTLP protobuf message", mut tx)
+        return
+    }
+    let scrubbed = h.scratch.decoded_body[0..decoded_len]
+    persist_batch(mut h, stream.signal, scrubbed)
+    h.stats.otlp_accepted += 1
+    grpc_send_ok(mut s, id, mut tx)
+}
+
+/// Drives all complete HTTP/2 frames currently in `rx`, appending outgoing frames to `tx`.
+pub fn GrpcH2Session.feed(
+    mut s: GrpcH2Session,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    mut h: CrimsonHandler,
+) {
+    let at: u64 = 0
+    while s.alive {
+        let ev = match try s.h2.receive_stream(rx.view_of(), mut at, mut tx) {
+            .Ok(e) => e
+            .Err(err) => {
+                grpc_note_h2_err(mut s, err)
+                continue
+            }
+        }
+        match move ev {
+            .None => break
+            .Some(.Headers { stream, headers, end_stream }) => {
+                grpc_on_headers(mut s, stream, headers, end_stream, mut h, mut tx)
+            }
+            .Some(.Data { stream, bytes, end_stream }) => {
+                grpc_on_data(mut s, stream, bytes.view_of(), end_stream, mut h, mut tx)
+            }
+            .Some(.Trailers { stream, .. }) => {
+                grpc_on_finish(mut s, stream, mut h, mut tx)
+            }
+            .Some(.Reset { stream, .. }) => {
+                grpc_remove_stream(mut s, stream)
+            }
+            .Some(.GoAway { .. }) => {
+                s.alive = false
+            }
+            .Some(.Informational { .. }) => {}
+        }
+    }
+    if at > 0 {
+        let rem = rx.view_of()[at..rx.len()].to_vec()
+        rx.clear()
+        if !rem.is_empty() {
+            rx.push_bytes(rem.view_of())
+        }
+    }
+}
+
+priv fn make_test_handler() -> (CrimsonHandler, std.sync.Channel<crimson.db.TelemetryBatch>, std.sync.Channel<crimson.db.sqlite.BatchIndexEntry>, std.sync.Channel<HeartbeatEvent>, std.sync.Channel<LiveQueryRequest>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>) {
+    let ch = std.sync.Channel.new<crimson.db.TelemetryBatch>(16)
+    let idx_ch = std.sync.Channel.new<crimson.db.sqlite.BatchIndexEntry>(16)
+    let hb_ch = std.sync.Channel.new<HeartbeatEvent>(16)
+    let q_ch = std.sync.Channel.new<LiveQueryRequest>(16)
+    let fb = std.sync.Shared.new_atomic<u64>(0)
+    let fby = std.sync.Shared.new_atomic<u64>(0)
+    let fe = std.sync.Shared.new_atomic<u64>(0)
+    let hma = std.sync.Shared.new_atomic<u64>(0)
+    let h = CrimsonHandler.new(
+        ch.sink(),
+        idx_ch.sink(),
+        hb_ch.sink(),
+        q_ch.sink(),
+        ServerOptions.default_serve(),
+        "test",
+        "wal",
+        fb.share(),
+        fby.share(),
+        fe.share(),
+        hma.share(),
+        0,
+        crimson.core.DayKey { year: 2026, month: 12, day: 30 },
+        "h2-test",
+    )
+    (move h, move ch, move idx_ch, move hb_ch, move q_ch, move fb, move fby, move fe, move hma)
+}
+
+priv fn push_grpc_frame(mut out: Vec<u8>, compressed: bool, payload: [u8]) {
+    let n = payload.len()
+    out.push(if compressed { 1u8 } else { 0u8 })
+    out.push(((n >> 24) & 0xff).to_u8())
+    out.push(((n >> 16) & 0xff).to_u8())
+    out.push(((n >> 8) & 0xff).to_u8())
+    out.push((n & 0xff).to_u8())
+    for i in 0..n {
+        out.push(payload[i])
+    }
+}
+
+test "GrpcH2Session accepts OTLP/gRPC Trace/Logs (plain + gzip), persists batches, and rejects invalid requests" {
+    let (h, ch, idx_ch, hb_ch, q_ch, fb, fby, fe, hma) = make_test_handler()
+    let res = try {
+        let srv_tx = std.bytes.Bytes.new()
+        let srv = GrpcH2Session.open(1024 * 1024, 4 * 1024 * 1024, mut srv_tx)
+
+        let cli_tx = std.bytes.Bytes.new()
+        let cli = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cli_tx)
+
+        // Verify preface detection.
+        assert is_h2_preface_prefix(b"GET /") == .Some(false)
+        assert is_h2_preface_prefix(b"PRI * ") == .None
+        assert is_h2_preface_prefix(cli_tx.view_of()) == .Some(true)
+
+        // Stream 1: uncompressed OTLP Traces Export.
+        let s1 = cli.open_stream([
+            http.H2Field.new(b":method", b"POST")
+            http.H2Field.new(b":scheme", b"http")
+            http.H2Field.new(b":authority", b"localhost:4317")
+            http.H2Field.new(b":path", b"/opentelemetry.proto.collector.trace.v1.TraceService/Export")
+            http.H2Field.new(b"content-type", b"application/grpc")
+        ], false, mut cli_tx)?
+        let frame1 = Vec.new<u8>()
+        push_grpc_frame(mut frame1, false, [0x0au8, 0x03, 97, 98, 99])
+        cli.send_data(s1, frame1.view_of(), true, mut cli_tx)?
+
+        // Stream 3: gzip-compressed OTLP Logs Export.
+        let s3 = cli.open_stream([
+            http.H2Field.new(b":method", b"POST")
+            http.H2Field.new(b":scheme", b"http")
+            http.H2Field.new(b":authority", b"localhost:4317")
+            http.H2Field.new(b":path", b"/opentelemetry.proto.collector.logs.v1.LogsService/Export")
+            http.H2Field.new(b"content-type", b"application/grpc+proto")
+            http.H2Field.new(b"grpc-encoding", b"gzip")
+        ], false, mut cli_tx)?
+        let gz = std.compress.gzip.compress([0x0au8, 0x03, 120, 121, 122])
+        let frame3 = Vec.new<u8>()
+        push_grpc_frame(mut frame3, true, gz.view_of())
+        cli.send_data(s3, frame3.view_of(), true, mut cli_tx)?
+
+        // Stream 5: unknown gRPC method -> UNIMPLEMENTED (12).
+        let _s5 = cli.open_stream([
+            http.H2Field.new(b":method", b"POST")
+            http.H2Field.new(b":scheme", b"http")
+            http.H2Field.new(b":authority", b"localhost:4317")
+            http.H2Field.new(b":path", b"/evil.Service/Unknown")
+            http.H2Field.new(b"content-type", b"application/grpc")
+        ], true, mut cli_tx)?
+
+        srv.feed(mut cli_tx, mut srv_tx, mut h)
+        assert h.stats.otlp_accepted == 2
+
+        let b1 = ch.try_recv()
+        assert b1.is_ok()
+        let b2 = ch.try_recv()
+        assert b2.is_ok()
+
+        // Verify client receives grpc-status: 0 on s1/s3 and grpc-status: 12 on s5.
+        let at: u64 = 0
+        let ok_statuses: u64 = 0
+        let unimpl_seen = false
+        loop {
+            match try cli.receive_stream(srv_tx.view_of(), mut at, mut cli_tx) {
+                .Ok(.Some(.Trailers { trailers, .. })) => {
+                    if std.bytes.eq(find_h2_header(trailers.view_of(), "grpc-status"), b"0") {
+                        ok_statuses += 1
+                    }
+                }
+                .Ok(.Some(.Headers { headers, end_stream: true, .. })) => {
+                    if std.bytes.eq(find_h2_header(headers.view_of(), "grpc-status"), b"12") {
+                        unimpl_seen = true
+                    }
+                }
+                .Ok(.None) => break
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+        assert ok_statuses == 2
+        assert unimpl_seen
+    }
+
+    h.release()
+    std.sync.Channel.release(move ch)
+    std.sync.Channel.close_drain(move idx_ch) { move _ => {} }
+    std.sync.Channel.release(move hb_ch)
+    std.sync.Channel.close_drain(move q_ch) { move r => r.release() }
+    std.sync.Shared.release_atomic(move fb)
+    std.sync.Shared.release_atomic(move fby)
+    std.sync.Shared.release_atomic(move fe)
+    std.sync.Shared.release_atomic(move hma)
+    res?
+}
