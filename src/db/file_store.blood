@@ -1,0 +1,269 @@
+namespace crimson.db
+
+const FILE_MAGIC: u32 = 0x424d5243 // "CRMB" little-endian
+
+/// Durable local append-only frame store (`<data_dir>/batches.cwal`) backing
+/// `MemoryStore` so telemetry persists cleanly across restarts even when the
+/// native TursoDB C library is not linked yet.
+pub struct FileStore {
+    pub data_dir: str
+    pub wal_path: str
+    pub mem: MemoryStore
+    pub scratch: CodecScratch
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..data.len() {
+        h = (h ^ data[i].to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(data, off).to_u64()
+    let hi = read_u32_le(data, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn signal_to_u8(s: crimson.core.SignalKind) -> u8 {
+    match s {
+        .Traces => 1
+        .Logs => 2
+        .Metrics => 3
+    }
+}
+
+priv fn u8_to_signal(v: u8) -> crimson.core.SignalKind {
+    match v {
+        1 => .Traces
+        2 => .Logs
+        _ => .Metrics
+    }
+}
+
+priv fn comp_to_u8(c: Compression) -> u8 {
+    match c {
+        .None => 0
+        .Zstd => 1
+        .Deflate => 2
+    }
+}
+
+priv fn u8_to_comp(v: u8) -> Compression {
+    match v {
+        1 => .Zstd
+        2 => .Deflate
+        _ => .None
+    }
+}
+
+priv fn encode_frame(b: TelemetryBatch, mut out: std.bytes.Bytes) {
+    let checksum = fnv1a_64(b.payload.view_of())
+    let node_bytes = std.bytes.of_str(b.id.node_instance_id)
+    out.push_u32_le(FILE_MAGIC)
+    out.push_u32_le(b.schema_version)
+    out.push_byte(signal_to_u8(b.signal))
+    out.push_byte(comp_to_u8(b.compression))
+    out.push_u16_le(b.day.year)
+    out.push_byte(b.day.month)
+    out.push_byte(b.day.day)
+    out.push_u64_le(b.id.batch_seq.value)
+    out.push_u64_le(b.raw_len)
+    out.push_u64_le(checksum)
+    out.push_u32_le(node_bytes.len().to_u32())
+    out.push_u32_le(b.payload.len().to_u32())
+    out.push_bytes(node_bytes.view_of())
+    out.push_bytes(b.payload.view_of())
+}
+
+/// Opens (creating `data_dir` if missing) a durable local `FileStore` and replays
+/// any existing valid WAL frames into `mem` with checksum and schema verification.
+pub fn FileStore.open(data_dir: str) -> FileStore needs { std.sys.Fs } fails { crimson.core.Error } {
+    if data_dir.trim().is_empty() {
+        fail crimson.core.Error.invalid_config("FileStore data_dir must not be empty")
+    }
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        e => fail crimson.core.Error.storage("failed to create data_dir '${data_dir}': ${std.text.show(e)}")
+    }
+    let wal_path = std.path.join(data_dir, "batches.cwal")
+    let mem = MemoryStore.new()
+    let exists = std.sys.Fs.exists(wal_path) catch {
+        e => fail crimson.core.Error.storage("failed to stat '${wal_path}': ${std.text.show(e)}")
+    }
+    if exists {
+        let raw = std.sys.Fs.read(wal_path) catch {
+            e => fail crimson.core.Error.storage("failed to read '${wal_path}': ${std.text.show(e)}")
+        }
+        let data = raw.view_of()
+        let pos: u64 = 0
+        // Frame header: 4+4+1+1+2+1+1+8+8+8+4+4 = 46 bytes
+        while pos + 46 <= data.len() {
+            let magic = read_u32_le(data, pos)
+            if magic != FILE_MAGIC {
+                break
+            }
+            let schema_ver = read_u32_le(data, pos + 4)
+            validate_schema_version(schema_ver)?
+            let signal = u8_to_signal(data[pos + 8])
+            let comp = u8_to_comp(data[pos + 9])
+            let year = data[pos + 10].to_u16() | (data[pos + 11].to_u16() << 8)
+            let month = data[pos + 12]
+            let day_num = data[pos + 13]
+            let seq = read_u64_le(data, pos + 14)
+            let raw_len = read_u64_le(data, pos + 22)
+            let checksum = read_u64_le(data, pos + 30)
+            let node_len = read_u32_le(data, pos + 38).to_u64()
+            let payload_len = read_u32_le(data, pos + 42).to_u64()
+            let body_start = pos + 46
+            if body_start + node_len + payload_len > data.len() {
+                // Truncated tail frame (e.g., crash mid-write): stop cleanly.
+                break
+            }
+            let node_slice = data[body_start..(body_start + node_len)]
+            let payload_slice = data[(body_start + node_len)..(body_start + node_len + payload_len)]
+            if fnv1a_64(payload_slice) != checksum {
+                // Corrupt tail frame: skip cleanly rather than crashing startup.
+                break
+            }
+            let node_id = std.text.from_utf8_slice(node_slice) catch {
+                std.Malformed { .. } => break
+            }
+            let day = crimson.core.DayKey.from_ymd_strict(year, month, day_num) catch {
+                crimson.core.Error { .. } => break
+            }
+            let batch = TelemetryBatch {
+                id: BatchId { node_instance_id: node_id, batch_seq: crimson.core.BatchSeq { value: seq } }
+                day: day
+                signal: signal
+                schema_version: schema_ver
+                compression: comp
+                payload: payload_slice.to_vec()
+                raw_len: raw_len
+                rollup: BatchRollup.empty(crimson.core.TimestampNs { raw: 0 })
+                trace_filter_bytes: []
+            }
+            let _ = mem.write_batches([batch])?
+            pos = body_start + node_len + payload_len
+        }
+    }
+    FileStore {
+        data_dir: data_dir.clone()
+        wal_path: wal_path
+        mem: mem
+        scratch: CodecScratch.new()
+    }
+}
+
+/// Persists batches atomically to disk with adaptive Zstd compression (`STR-04`)
+/// and idempotent deduplication (`STR-01`).
+pub fn FileStore.write_batches(
+    mut s: FileStore,
+    batches: [TelemetryBatch],
+) -> WriteOutcome needs { std.sys.Fs } fails { crimson.core.Error } {
+    let encoded: Vec<TelemetryBatch> = []
+    for i in 0..batches.len() {
+        let b = batches[i].clone()
+        let comp = if b.compression == .None {
+            compress_adaptive(b.payload.view_of(), mut s.scratch)
+        } else {
+            EncodedPayload { compression: b.compression, bytes: b.payload.clone(), raw_len: b.raw_len }
+        }
+        encoded.push(TelemetryBatch {
+            id: b.id
+            day: b.day
+            signal: b.signal
+            schema_version: b.schema_version
+            compression: comp.compression
+            payload: comp.bytes
+            raw_len: comp.raw_len
+            rollup: b.rollup
+            trace_filter_bytes: b.trace_filter_bytes
+        })
+    }
+
+    let outcome = s.mem.write_batches(encoded.view_of())?
+    if outcome.inserted > 0 {
+        // Rewrite compacted atomic snapshot so durability survives abrupt kills (no torn files).
+        let buf = std.bytes.Bytes.with_capacity(256)
+        for i in 0..s.mem.batch_order.len() {
+            if s.mem.batches.get_view(s.mem.batch_order[i]) is .Some(bv) {
+                encode_frame(bv.to_owned(), mut buf)
+            }
+        }
+        let vec = std.bytes.Bytes.into_vec(move buf)
+        std.sys.Fs.write(s.wal_path, vec) catch {
+            e => fail crimson.core.Error.storage("failed to persist WAL '${s.wal_path}': ${std.text.show(e)}")
+        }
+    }
+    outcome
+}
+
+/// Persists the current in-memory frame snapshot atomically to `s.wal_path`.
+pub fn FileStore.flush_all(s: FileStore) needs { std.sys.Fs } fails { crimson.core.Error } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for i in 0..s.mem.batch_order.len() {
+        if s.mem.batches.get_view(s.mem.batch_order[i]) is .Some(bv) {
+            encode_frame(bv.to_owned(), mut buf)
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move buf)
+    std.sys.Fs.write(s.wal_path, vec) catch {
+        e => fail crimson.core.Error.storage("failed to persist WAL '${s.wal_path}': ${std.text.show(e)}")
+    }
+}
+
+pub fn FileStore.batch_count(s: FileStore) -> u64 {
+    s.mem.batch_order.len()
+}
+
+pub fn FileStore.total_stored_bytes(s: FileStore) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.mem.batch_order.len() {
+        if s.mem.batches.get_view(s.mem.batch_order[i]) is .Some(bv) {
+            total += bv.payload.len()
+        }
+    }
+    total
+}
+
+test "FileStore persists compressed batches across close and reopen with idempotency" {
+    provide { std.sys.MemFs } {
+        let day = crimson.core.DayKey.from_ymd_strict(2026, 12, 29)?
+        let payload = Vec.new<u8>()
+        for _ in 0..256 {
+            payload.push(65u8)
+        }
+        let batch = TelemetryBatch {
+            id: BatchId { node_instance_id: "node-fs", batch_seq: crimson.core.BatchSeq { value: 1 } }
+            day: day
+            signal: .Logs
+            schema_version: CURRENT_SCHEMA_VERSION
+            compression: .None
+            payload: payload
+            raw_len: 256
+            rollup: BatchRollup.empty(crimson.core.TimestampNs { raw: 100 })
+            trace_filter_bytes: []
+        }
+
+        let store1 = FileStore.open("/tmp/crimson-test-db")?
+        let out1 = store1.write_batches([batch.clone()])?
+        assert out1.inserted == 1
+        assert store1.total_stored_bytes() < 256
+
+        // Reopen from disk and verify exact replay + deduplication (STR-01).
+        let store2 = FileStore.open("/tmp/crimson-test-db")?
+        assert store2.batch_count() == 1
+        let out2 = store2.write_batches([batch])?
+        assert out2.inserted == 0
+        assert out2.deduplicated == 1
+    }
+}

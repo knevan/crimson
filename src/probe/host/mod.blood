@@ -9,7 +9,7 @@ pub enum Platform {
 }
 
 /// Canonical cross-platform host & container telemetry snapshot.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct HostMetricsSnapshot {
     pub platform: Platform
     pub cpu_usage_bps: u16
@@ -71,12 +71,233 @@ pub fn parse_proc_loadavg_x100(content: str) -> u64 fails { crimson.core.Error }
     (val * 100.0).to_u64()
 }
 
-test "parse_proc_meminfo and parse_proc_loadavg_x100 extract Linux counters cleanly" {
+priv fn split_ws_nonempty(line: str) -> Vec<str> {
+    let raw = line.trim().split(" ")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Parses the aggregate `cpu` line of Linux `/proc/stat`, returning `(total_ticks, idle_ticks)`.
+pub fn parse_proc_stat_cpu(content: str) -> (u64, u64) {
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("cpu ") {
+            let cols = split_ws_nonempty(line)
+            let total: u64 = 0
+            let idle: u64 = 0
+            for j in 1..cols.len() {
+                let v = std.num.parse_u64(cols[j]) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                total += v
+                if j == 4 || j == 5 {
+                    // idle + iowait
+                    idle += v
+                }
+            }
+            return (total, idle)
+        }
+    }
+    (0, 0)
+}
+
+/// Computes CPU utilization in basis points (`0..=10000`) from two `/proc/stat` snapshots.
+pub fn cpu_usage_bps_from_deltas(total_ticks: u64, idle_ticks: u64) -> u16 {
+    if total_ticks == 0 || idle_ticks >= total_ticks {
+        return 0
+    }
+    let busy = total_ticks - idle_ticks
+    ((busy * 10000) / total_ticks).to_u16()
+}
+
+/// Parses Linux `/proc/diskstats` returning `(read_bytes, write_bytes)` across all block devices
+/// (512-byte sectors).
+pub fn parse_proc_diskstats(content: str) -> (u64, u64) {
+    let read_sectors: u64 = 0
+    let write_sectors: u64 = 0
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let cols = split_ws_nonempty(lines[i])
+        // Standard fields: 0=major 1=minor 2=name 3=reads 4=merged 5=sectors_read ... 9=sectors_written
+        if cols.len() >= 10 {
+            let rs = std.num.parse_u64(cols[5]) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            let ws = std.num.parse_u64(cols[9]) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            read_sectors += rs
+            write_sectors += ws
+        }
+    }
+    (read_sectors * 512, write_sectors * 512)
+}
+
+/// Parses Linux `/proc/net/dev` returning `(rx_bytes, tx_bytes)` excluding loopback (`lo`).
+pub fn parse_proc_net_dev(content: str) -> (u64, u64) {
+    let rx: u64 = 0
+    let tx: u64 = 0
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        let colon = line.find(":") catch { NotFound => continue }
+        let iface = line[0..colon].trim()
+        if iface == "lo" {
+            continue
+        }
+        let cols = split_ws_nonempty(line[(colon + 1)..line.len()])
+        if cols.len() >= 9 {
+            let r = std.num.parse_u64(cols[0]) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            let t = std.num.parse_u64(cols[8]) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            rx += r
+            tx += t
+        }
+    }
+    (rx, tx)
+}
+
+/// Parses cgroups v2 `/sys/fs/cgroup/memory.max` (`"max"` returns `None`).
+pub fn parse_cgroup_memory_max(content: str) -> Option<u64> {
+    let trimmed = content.trim()
+    if trimmed.is_empty() || trimmed == "max" {
+        return .None
+    }
+    let val = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+/// Reads live Linux host & container metrics from `proc_root` (typically `"/proc"`)
+/// and `cgroup_mem_max_path` (typically `"/sys/fs/cgroup/memory.max"`).
+pub fn collect_linux_host_metrics_from(
+    proc_root: str,
+    cgroup_mem_max_path: str,
+) -> HostMetricsSnapshot needs { std.sys.Fs } fails { crimson.core.Error } {
+    let mem_path = std.path.join(proc_root, "meminfo")
+    let mem_txt = std.sys.Fs.read_text(mem_path) catch {
+        std.sys.IoError { .. } => fail crimson.core.Error.storage("failed to read ${mem_path}")
+        std.Malformed { .. } => fail crimson.core.Error.storage("${mem_path} is not valid UTF-8")
+    }
+    let mem = parse_proc_meminfo(mem_txt)
+
+    let stat_txt = std.sys.Fs.read_text(std.path.join(proc_root, "stat")) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let cpu = parse_proc_stat_cpu(stat_txt)
+
+    let load_txt = std.sys.Fs.read_text(std.path.join(proc_root, "loadavg")) catch {
+        std.sys.IoError { .. } => "0.0"
+        std.Malformed { .. } => "0.0"
+    }
+    let load_x100 = parse_proc_loadavg_x100(load_txt) catch {
+        crimson.core.Error { .. } => 0
+    }
+
+    let disk_txt = std.sys.Fs.read_text(std.path.join(proc_root, "diskstats")) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let disk = parse_proc_diskstats(disk_txt)
+
+    let net_txt = std.sys.Fs.read_text(std.path.join(proc_root, "net/dev")) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let net = parse_proc_net_dev(net_txt)
+
+    let cg_txt = std.sys.Fs.read_text(cgroup_mem_max_path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let cg_limit = parse_cgroup_memory_max(cg_txt)
+
+    HostMetricsSnapshot {
+        platform: .Linux
+        cpu_usage_bps: cpu_usage_bps_from_deltas(cpu.0, cpu.1)
+        mem_total_bytes: mem.0
+        mem_available_bytes: mem.1
+        load_1m_x100: load_x100
+        disk_read_bytes: disk.0
+        disk_write_bytes: disk.1
+        net_rx_bytes: net.0
+        net_tx_bytes: net.1
+        cgroup_mem_limit_bytes: cg_limit
+    }
+}
+
+/// Reads live Linux host & container metrics directly from `/proc` and cgroups v2.
+pub fn collect_linux_host_metrics() -> HostMetricsSnapshot needs { std.sys.Fs } fails { crimson.core.Error } {
+    collect_linux_host_metrics_from("/proc", "/sys/fs/cgroup/memory.max")?
+}
+
+test "all Linux /proc and cgroups v2 parsers extract host metrics accurately" {
     let meminfo = "MemTotal:       16384000 kB\nMemFree:         2000000 kB\nMemAvailable:    8192000 kB\n"
     let mem = parse_proc_meminfo(meminfo)
     assert mem.0 == 16384000 * 1024
     assert mem.1 == 8192000 * 1024
 
-    let load = parse_proc_loadavg_x100("1.42 0.98 0.75 2/412 12345\n")?
-    assert load == 142
+    assert parse_proc_loadavg_x100("1.42 0.98 0.75 2/412 12345\n")? == 142
+
+    let stat = "cpu  100 0 50 350 0 0 0 0 0 0\ncpu0 50 0 25 175 0 0 0 0 0 0\n"
+    let cpu = parse_proc_stat_cpu(stat)
+    assert cpu.0 == 500
+    assert cpu.1 == 350
+    assert cpu_usage_bps_from_deltas(cpu.0, cpu.1) == 3000
+
+    let disk = "   8       0 sda 10 0 200 5 20 0 400 10 0 5 15\n"
+    let d = parse_proc_diskstats(disk)
+    assert d.0 == 200 * 512
+    assert d.1 == 400 * 512
+
+    let net = "Inter-|   Receive\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  eth0: 12345 10 0 0 0 0 0 0 67890 20 0 0 0 0 0 0\n"
+    let n = parse_proc_net_dev(net)
+    assert n.0 == 12345
+    assert n.1 == 67890
+
+    assert parse_cgroup_memory_max("max\n").is_none()
+    assert parse_cgroup_memory_max("536870912\n") == .Some(536870912)
+}
+
+test "collect_linux_host_metrics reads /proc files via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("proc/net")?
+        std.sys.Fs.make_dir_all("sys/fs/cgroup")?
+        std.sys.Fs.write("proc/meminfo", std.bytes.of_str("MemTotal: 1024 kB\nMemAvailable: 512 kB\n"))?
+        std.sys.Fs.write("proc/stat", std.bytes.of_str("cpu  20 0 30 50 0 0 0 0 0 0\n"))?
+        std.sys.Fs.write("proc/loadavg", std.bytes.of_str("0.75 0.50 0.25 1/100 1\n"))?
+        std.sys.Fs.write("proc/diskstats", std.bytes.of_str("   8 0 sda 1 0 10 0 2 0 20 0 0 0 0\n"))?
+        std.sys.Fs.write("proc/net/dev", std.bytes.of_str("  eth0: 100 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n"))?
+        std.sys.Fs.write("sys/fs/cgroup/memory.max", std.bytes.of_str("268435456\n"))?
+
+        let snap = collect_linux_host_metrics_from("proc", "sys/fs/cgroup/memory.max")?
+        assert snap.platform == .Linux
+        assert snap.cpu_usage_bps == 5000
+        assert snap.mem_total_bytes == 1024 * 1024
+        assert snap.mem_available_bytes == 512 * 1024
+        assert snap.load_1m_x100 == 75
+        assert snap.disk_read_bytes == 5120
+        assert snap.disk_write_bytes == 10240
+        assert snap.net_rx_bytes == 100
+        assert snap.net_tx_bytes == 200
+        assert snap.cgroup_mem_limit_bytes == .Some(268435456)
+    }
 }

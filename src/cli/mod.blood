@@ -30,11 +30,15 @@ pub enum Command {
     Version
 }
 
-/// Parsed CLI invocation including subcommand and output format flag (`--json`).
-@derive(Copy, Eq)
+/// Parsed CLI invocation including subcommand, output format, and server runtime flags.
 pub struct ParsedCli {
     pub command: Command
     pub format: OutputFormat
+    pub host: str
+    pub port: Option<u16>
+    pub data_dir: str
+    pub allow_insecure: bool
+    pub auth_token_env: str
 }
 
 pub fn parse_command(args: Vec<str>) -> Command {
@@ -44,13 +48,40 @@ pub fn parse_command(args: Vec<str>) -> Command {
 pub fn parse_cli(args: Vec<str>) -> ParsedCli {
     let format: OutputFormat = .Text
     let cmd_str = ""
-    for i in 0..args.len() {
+    let host = "127.0.0.1"
+    let port: Option<u16> = .None
+    let data_dir = "./data"
+    let allow_insecure = false
+    let auth_token_env = ""
+
+    let i: u64 = 0
+    while i < args.len() {
         let a = args[i].clone()
         if a == "--json" {
             format = .Json
+        } else if a == "--allow-insecure-non-loopback" {
+            allow_insecure = true
+        } else if a == "--host" && i + 1 < args.len() {
+            i += 1
+            host = args[i].clone()
+        } else if a == "--port" && i + 1 < args.len() {
+            i += 1
+            let p_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if p_opt is .Some(p) {
+                if p > 0 && p <= 65535 {
+                    port = .Some(p.to_u16())
+                }
+            }
+        } else if a == "--data-dir" && i + 1 < args.len() {
+            i += 1
+            data_dir = args[i].clone()
+        } else if a == "--auth-token-env" && i + 1 < args.len() {
+            i += 1
+            auth_token_env = args[i].clone()
         } else if cmd_str.is_empty() {
             cmd_str = a
         }
+        i += 1
     }
     let command: Command = if cmd_str.is_empty() || cmd_str == "--help" || cmd_str == "-h" || cmd_str == "help" {
         .Help
@@ -91,7 +122,15 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
     } else {
         .Help
     }
-    ParsedCli { command: command, format: format }
+    ParsedCli {
+        command: command
+        format: format
+        host: host
+        port: port
+        data_dir: data_dir
+        allow_insecure: allow_insecure
+        auth_token_env: auth_token_env
+    }
 }
 
 /// Strips terminal control characters (C0/C1, ESC) and Unicode BiDi override codepoints
@@ -174,10 +213,65 @@ priv fn self_check_defaults() -> bool {
     ok_local && ok_sync && ok_day && ok_budget && ok_range && ok_counters
 }
 
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let parsed = parse_cli(std.os.args())
+    let env_token: Option<std.Redacted<str>> = if parsed.auth_token_env.is_empty() {
+        .None
+    } else {
+        match std.sys.Env.var(parsed.auth_token_env) {
+            .Some(v) => if v.is_empty() { .None } else { .Some(std.Redacted.new(v)) }
+            .None => .None
+        }
+    }
     try {
         match parsed.command {
+            .Serve => {
+                let opts = crimson.server.ServerOptions {
+                    host: parsed.host
+                    port: parsed.port ?? 4318u16
+                    data_dir: parsed.data_dir
+                    read_only: false
+                    allow_insecure_non_loopback: parsed.allow_insecure
+                    ingest_token: env_token
+                    max_body_bytes: 4 * 1024 * 1024
+                    max_connections: 256
+                }
+                crimson.server.run_http_server(opts) catch {
+                    err => {
+                        std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                        return 1u8
+                    }
+                }
+                0u8
+            }
+            .Web => {
+                let opts = crimson.server.ServerOptions {
+                    host: parsed.host
+                    port: parsed.port ?? 8080u16
+                    data_dir: parsed.data_dir
+                    read_only: true
+                    allow_insecure_non_loopback: parsed.allow_insecure
+                    ingest_token: env_token
+                    max_body_bytes: 1 * 1024 * 1024
+                    max_connections: 128
+                }
+                crimson.server.run_http_server(opts) catch {
+                    err => {
+                        std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                        return 1u8
+                    }
+                }
+                0u8
+            }
+            .Mcp => {
+                crimson.server.run_mcp_stdio(parsed.data_dir) catch {
+                    err => {
+                        std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                        return 1u8
+                    }
+                }
+                0u8
+            }
             .Version => {
                 if parsed.format == .Json {
                     std.sys.Stdio.write_out("{\"name\":\"${crimson.name()}\",\"version\":\"${crimson.version()}\"}\n")?
