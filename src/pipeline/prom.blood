@@ -1,0 +1,106 @@
+namespace crimson.pipeline
+
+/// Summary of a validated Prometheus remote_write 1.0 / 2.0 request (`POST /api/v1/write`).
+@derive(Copy, Eq)
+pub struct PromWriteSummary {
+    pub decoded_bytes: u64
+    pub timeseries_count: u64
+    pub metadata_count: u64
+    pub has_native_histograms: bool
+    pub has_exemplars: bool
+}
+
+/// Validates and inspects a Snappy-compressed Prometheus remote_write Protobuf payload.
+/// Preserves native histogram (field 4 of TimeSeries) and exemplar (field 3) markers.
+pub fn decode_prom_remote_write(
+    snappy_body: [u8],
+    max_decompressed_bytes: u64,
+    mut snappy_scratch: snappy.DecompressScratch,
+    mut out_buf: Vec<u8>,
+) -> PromWriteSummary fails { crimson.core.Error } {
+    out_buf.clear()
+    let decoded_len = snappy.decompress_with_scratch_into(
+        snappy_body,
+        max_decompressed_bytes,
+        mut snappy_scratch,
+        mut out_buf,
+    ) catch {
+        e => fail crimson.core.Error.invalid_input("invalid Snappy Prometheus payload: ${std.text.show(e)}")
+    }
+    let payload = out_buf[0..decoded_len]
+    let opts = proto.Options {
+        max_message_bytes: max_decompressed_bytes
+        max_depth: 32
+        max_fields: 1_000_000
+        max_unknown_bytes: max_decompressed_bytes
+        discard_unknown: true
+    }
+    let reader = proto.Reader.new(payload, opts) catch {
+        e => fail crimson.core.Error.invalid_input("malformed Prometheus WriteRequest: ${std.text.show(e)}")
+    }
+
+    let ts_count: u64 = 0
+    let meta_count: u64 = 0
+    let has_hist = false
+    let has_ex = false
+
+    loop {
+        let next = reader.next(payload) catch {
+            e => fail crimson.core.Error.invalid_input("malformed Prometheus field: ${std.text.show(e)}")
+        }
+        match next {
+            .None => break
+            .Some(f) => {
+                // WriteRequest.timeseries = field 1; WriteRequest.metadata = field 3.
+                if f.number() == 1 {
+                    ts_count += 1
+                    let ts_reader = reader.child(payload, f) catch {
+                        proto.Error { .. } => continue
+                    }
+                    loop {
+                        let sub = ts_reader.next(payload) catch {
+                            proto.Error { .. } => break
+                        }
+                        match sub {
+                            .None => break
+                            .Some(sf) => {
+                                if sf.number() == 3 {
+                                    has_ex = true
+                                } else if sf.number() == 4 {
+                                    has_hist = true
+                                }
+                            }
+                        }
+                    }
+                } else if f.number() == 3 {
+                    meta_count += 1
+                }
+            }
+        }
+    }
+
+    PromWriteSummary {
+        decoded_bytes: decoded_len
+        timeseries_count: ts_count
+        metadata_count: meta_count
+        has_native_histograms: has_hist
+        has_exemplars: has_ex
+    }
+}
+
+test "decode_prom_remote_write decompresses Snappy and validates timeseries, histograms, exemplars" {
+    // WriteRequest { timeseries (field 1): { exemplar (field 3): "e", histogram (field 4): "h" } }
+    let inner_ts: Vec<u8> = [0x1au8, 0x01, 101, 0x22, 0x01, 104]
+    let wr: Vec<u8> = [0x0au8, inner_ts.len().to_u8()]
+    for i in 0..inner_ts.len() {
+        wr.push(inner_ts[i])
+    }
+    let compressed = snappy.compress(wr.view_of())?
+    let scratch = snappy.DecompressScratch.new()
+    let out = Vec.new<u8>()
+
+    let summary = decode_prom_remote_write(compressed.view_of(), 4096, mut scratch, mut out)?
+    assert summary.timeseries_count == 1
+    assert summary.has_exemplars
+    assert summary.has_native_histograms
+}

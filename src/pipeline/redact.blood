@@ -1,0 +1,528 @@
+namespace crimson.pipeline
+
+/// Configuration for the in-place streaming secret redactor.
+pub struct RedactConfig {
+    pub redact_keys: bool
+    pub redact_tokens: bool
+    pub redact_urls: bool
+    pub redact_jwt: bool
+    pub redact_pem: bool
+    pub redact_cards: bool
+    pub enable_entropy: bool
+    pub min_entropy_len: u64
+    pub min_entropy_x100: u64
+    pub custom_keys: Vec<str>
+    pub allowlist: Vec<str>
+}
+
+pub fn RedactConfig.default() -> RedactConfig {
+    RedactConfig {
+        redact_keys: true
+        redact_tokens: true
+        redact_urls: true
+        redact_jwt: true
+        redact_pem: true
+        redact_cards: true
+        enable_entropy: false
+        min_entropy_len: 24
+        min_entropy_x100: 420
+        custom_keys: []
+        allowlist: []
+    }
+}
+
+/// Statistics returned after one in-place redaction pass.
+@derive(Copy, Eq)
+pub struct RedactStats {
+    pub bytes_redacted: u64
+    pub findings: u64
+}
+
+const REDACT_BYTE: u8 = 42
+
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 95
+        || b == 45
+        || b == 46
+        || b == 43
+        || b == 47
+        || b == 61
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn overwrite_range(mut buf: [u8], start: u64, end: u64) -> u64 {
+    let changed: u64 = 0
+    let hi = std.num.min(end, buf.len())
+    for i in start..hi {
+        if buf[i] != REDACT_BYTE {
+            buf[i] = REDACT_BYTE
+            changed += 1
+        }
+    }
+    changed
+}
+
+/// Matches known secret token prefixes and overwrites the secret body in place.
+/// Keeps a minimal prefix or replaces the entire value with `*` (wire-safe & idempotent).
+priv fn redact_known_prefixes(mut buf: [u8], mut stats: RedactStats) {
+    let prefixes = [
+        "AKIA", "ASIA",
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+        "glpat-",
+        "xoxb-", "xoxp-", "xoxa-", "xoxs-",
+        "sk_live_", "rk_live_", "sk_test_", "rk_test_",
+        "AIza",
+        "sk-proj-", "sk-ant-", "sk-",
+        "npm_",
+    ]
+    let i: u64 = 0
+    while i < buf.len() {
+        let matched_len: u64 = 0
+        for p in 0..prefixes.len() {
+            let pfx = prefixes[p]
+            if bytes_starts_with(buf, i, pfx) {
+                matched_len = pfx.len()
+                break
+            }
+        }
+        if matched_len > 0 {
+            let val_start = i + matched_len
+            let end = val_start
+            while end < buf.len() && is_token_char(buf[end]) {
+                end += 1
+            }
+            // Require a realistic secret tail (>= 12 chars) so prose words like "sk-foo" aren't clobbered.
+            if end - val_start >= 12 {
+                let c = overwrite_range(mut buf, val_start, end)
+                if c > 0 {
+                    stats.bytes_redacted += c
+                    stats.findings += 1
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Redacts `Bearer <token>` and `Basic <token>` header values in place.
+priv fn redact_auth_schemes(mut buf: [u8], mut stats: RedactStats) {
+    let schemes = ["bearer ", "basic "]
+    let i: u64 = 0
+    while i < buf.len() {
+        let matched_len: u64 = 0
+        for s in 0..schemes.len() {
+            if bytes_starts_with_ci(buf, i, schemes[s]) {
+                matched_len = schemes[s].len()
+                break
+            }
+        }
+        if matched_len > 0 {
+            let start = i + matched_len
+            let end = start
+            while end < buf.len() && is_token_char(buf[end]) {
+                end += 1
+            }
+            if end > start {
+                let c = overwrite_range(mut buf, start, end)
+                if c > 0 {
+                    stats.bytes_redacted += c
+                    stats.findings += 1
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Redacts URL passwords in `scheme://user:password@host`.
+priv fn redact_url_credentials(mut buf: [u8], mut stats: RedactStats) {
+    let i: u64 = 0
+    while i + 3 < buf.len() {
+        if bytes_starts_with(buf, i, "://") {
+            let auth_start = i + 3
+            let j = auth_start
+            let colon_pos: Option<u64> = .None
+            while j < buf.len() {
+                let b = buf[j]
+                if b == 47 || b == 63 || b == 35 || b == 32 || b == 34 || b == 10 || b == 13 {
+                    break
+                }
+                if b == 58 && colon_pos.is_none() {
+                    colon_pos = .Some(j)
+                } else if b == 64 {
+                    if colon_pos is .Some(cp) {
+                        let c = overwrite_range(mut buf, cp + 1, j)
+                        if c > 0 {
+                            stats.bytes_redacted += c
+                            stats.findings += 1
+                        }
+                    }
+                    break
+                }
+                j += 1
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Redacts JWT tokens (`eyJ<header>.<payload>.<sig>`).
+priv fn redact_jwts(mut buf: [u8], mut stats: RedactStats) {
+    let i: u64 = 0
+    while i + 10 < buf.len() {
+        if bytes_starts_with(buf, i, "eyJ") {
+            let j = i
+            let dots: u32 = 0
+            while j < buf.len() && is_token_char(buf[j]) {
+                if buf[j] == 46 {
+                    dots += 1
+                }
+                j += 1
+            }
+            if dots == 2 && j - i >= 20 {
+                let c = overwrite_range(mut buf, i, j)
+                if c > 0 {
+                    stats.bytes_redacted += c
+                    stats.findings += 1
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Redacts PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` ... `-----END`).
+priv fn redact_pem_blocks(mut buf: [u8], mut stats: RedactStats) {
+    let i: u64 = 0
+    while i < buf.len() {
+        if bytes_starts_with(buf, i, "-----BEGIN ") {
+            let body_start = i + 11
+            let header_end = body_start
+            let found_priv = false
+            while header_end < buf.len() && !bytes_starts_with(buf, header_end, "-----") {
+                if bytes_starts_with(buf, header_end, "PRIVATE KEY") {
+                    found_priv = true
+                }
+                header_end += 1
+            }
+            if found_priv && header_end + 5 <= buf.len() {
+                let content_start = header_end + 5
+                let end = content_start
+                while end < buf.len() && !bytes_starts_with(buf, end, "-----END ") {
+                    end += 1
+                }
+                let c = overwrite_range(mut buf, content_start, end)
+                if c > 0 {
+                    stats.bytes_redacted += c
+                    stats.findings += 1
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn luhn_valid_digits(digits: [u8]) -> bool {
+    if digits.len() < 13 || digits.len() > 19 {
+        return false
+    }
+    let sum: u32 = 0
+    let double_next = false
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        let d = (digits[i] - 48).to_u32()
+        let add = if double_next {
+            let x = d * 2
+            if x > 9 { x - 9 } else { x }
+        } else {
+            d
+        }
+        sum += add
+        double_next = !double_next
+    }
+    sum % 10 == 0
+}
+
+/// Redacts Luhn-valid payment card numbers (13–19 digits with optional spaces or hyphens).
+priv fn redact_luhn_cards(mut buf: [u8], mut stats: RedactStats) {
+    let i: u64 = 0
+    while i < buf.len() {
+        if is_digit(buf[i]) {
+            let j = i
+            let digits = Vec.with_capacity<u8>(20)
+            while j < buf.len() && digits.len() <= 19 {
+                let b = buf[j]
+                if is_digit(b) {
+                    digits.push(b)
+                    j += 1
+                } else if (b == 45 || b == 32) && j + 1 < buf.len() && is_digit(buf[j + 1]) {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if luhn_valid_digits(digits.view_of()) {
+                let c = overwrite_range(mut buf, i, j)
+                if c > 0 {
+                    stats.bytes_redacted += c
+                    stats.findings += 1
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Redacts values associated with sensitive attribute keys in JSON (`"key":"val"`)
+/// or `key=val` / `key: val` pairs.
+priv fn redact_sensitive_keys(mut buf: [u8], custom_keys: [str], mut stats: RedactStats) {
+    let base_keys = [
+        "password", "passwd", "secret", "token", "api_key", "apikey",
+        "authorization", "cookie", "set-cookie", "cvv", "ssn",
+    ]
+    let i: u64 = 0
+    while i < buf.len() {
+        let key_len: u64 = 0
+        for k in 0..base_keys.len() {
+            if bytes_starts_with_ci(buf, i, base_keys[k]) {
+                key_len = base_keys[k].len()
+                break
+            }
+        }
+        if key_len == 0 {
+            for k in 0..custom_keys.len() {
+                if !custom_keys[k].is_empty() && bytes_starts_with_ci(buf, i, custom_keys[k]) {
+                    key_len = custom_keys[k].len()
+                    break
+                }
+            }
+        }
+        if key_len > 0 {
+            let p = i + key_len
+            // Skip optional closing quote and separator (`:`, `=`) and spaces.
+            if p < buf.len() && buf[p] == 34 {
+                p += 1
+            }
+            while p < buf.len() && (buf[p] == 32 || buf[p] == 9) {
+                p += 1
+            }
+            if p < buf.len() && (buf[p] == 58 || buf[p] == 61) {
+                p += 1
+                while p < buf.len() && (buf[p] == 32 || buf[p] == 9) {
+                    p += 1
+                }
+                let quoted = p < buf.len() && buf[p] == 34
+                if quoted {
+                    p += 1
+                }
+                let v_start = p
+                let v_end = p
+                while v_end < buf.len() {
+                    let b = buf[v_end]
+                    if quoted {
+                        if b == 34 {
+                            break
+                        }
+                    } else if b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 59 || b == 38 || b == 125 || b == 93 || b == 34 {
+                        break
+                    }
+                    v_end += 1
+                }
+                if v_end > v_start {
+                    let c = overwrite_range(mut buf, v_start, v_end)
+                    if c > 0 {
+                        stats.bytes_redacted += c
+                        stats.findings += 1
+                    }
+                }
+                i = v_end
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Fast integer-scaled log2 approximation (returns `floor(log2(x) * 100)`) without libm.
+priv fn log2_x100(x: u64) -> u64 {
+    if x <= 1 {
+        return 0
+    }
+    let msb: u64 = 0
+    let v = x
+    while v > 1 {
+        v = v >> 1
+        msb += 1
+    }
+    let base = x - (1u64 << msb)
+    let frac = (base * 100) >> msb
+    msb * 100 + frac
+}
+
+/// Computes Shannon entropy scaled by 100 (e.g., 420 means ~4.20 bits/byte).
+pub fn shannon_entropy_x100(slice: [u8]) -> u64 {
+    let n = slice.len()
+    if n == 0 {
+        return 0
+    }
+    let counts = Vec.filled<u64>(256, 0)
+    for i in 0..n {
+        let idx = slice[i].to_u64()
+        counts[idx] = counts[idx] + 1
+    }
+    let log_n = log2_x100(n)
+    let sum: u64 = 0
+    for c in 0..256 {
+        let freq = counts[c]
+        if freq > 0 {
+            let log_f = log2_x100(freq)
+            if log_n > log_f {
+                sum += freq * (log_n - log_f)
+            }
+        }
+    }
+    sum / n
+}
+
+priv fn is_allowlisted(buf: [u8], start: u64, end: u64, allowlist: [str]) -> bool {
+    let len = end - start
+    for i in 0..allowlist.len() {
+        let a = allowlist[i]
+        if a.len() == len && bytes_starts_with(buf, start, a) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn redact_high_entropy(
+    mut buf: [u8],
+    min_len: u64,
+    min_entropy_x100: u64,
+    allowlist: [str],
+    mut stats: RedactStats,
+) {
+    let i: u64 = 0
+    while i < buf.len() {
+        if is_token_char(buf[i]) {
+            let j = i
+            while j < buf.len() && is_token_char(buf[j]) {
+                j += 1
+            }
+            if j - i >= min_len && !is_allowlisted(buf, i, j, allowlist) {
+                let ent = shannon_entropy_x100(buf[i..j])
+                if ent >= min_entropy_x100 {
+                    let c = overwrite_range(mut buf, i, j)
+                    if c > 0 {
+                        stats.bytes_redacted += c
+                        stats.findings += 1
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Performs in-place, wire-preserving, idempotent secret redaction on `buf`.
+pub fn redact_in_place(mut buf: [u8], config: RedactConfig) -> RedactStats {
+    let stats = RedactStats { bytes_redacted: 0, findings: 0 }
+    if config.redact_pem {
+        redact_pem_blocks(mut buf, mut stats)
+    }
+    if config.redact_urls {
+        redact_url_credentials(mut buf, mut stats)
+    }
+    if config.redact_keys {
+        redact_sensitive_keys(mut buf, config.custom_keys.view_of(), mut stats)
+    }
+    if config.redact_tokens {
+        redact_auth_schemes(mut buf, mut stats)
+        redact_known_prefixes(mut buf, mut stats)
+    }
+    if config.redact_jwt {
+        redact_jwts(mut buf, mut stats)
+    }
+    if config.redact_cards {
+        redact_luhn_cards(mut buf, mut stats)
+    }
+    if config.enable_entropy {
+        redact_high_entropy(mut buf, config.min_entropy_len, config.min_entropy_x100, config.allowlist.view_of(), mut stats)
+    }
+    stats
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_prefix_redact_kernel(mut buf: [u8]) -> RedactStats {
+    let stats = RedactStats { bytes_redacted: 0, findings: 0 }
+    redact_auth_schemes(mut buf, mut stats)
+    redact_url_credentials(mut buf, mut stats)
+    redact_jwts(mut buf, mut stats)
+    stats
+}
+
+test "redact_in_place scrubs keys, tokens, URLs, JWTs, PEMs, and is idempotent" {
+    let sample = "{\"password\":\"hunter2\",\"url\":\"https://alice:s3cr3t@db.local/app\",\"auth\":\"Bearer mytoken123\",\"aws\":\"AKIAIOSFODNN7EXAMPLE\",\"jwt\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\"}"
+    let buf = std.bytes.of_str(sample)
+    let orig_len = buf.len()
+
+    let s1 = buf.items.slice_mut(0, buf.len())
+    let stats1 = redact_in_place(mut s1, RedactConfig.default())
+    assert stats1.findings >= 4
+    let redacted = std.text.from_utf8_slice(buf.view_of())?
+    assert redacted.len() == orig_len
+    assert !redacted.contains("hunter2")
+    assert !redacted.contains("s3cr3t")
+    assert !redacted.contains("mytoken123")
+    assert !redacted.contains("IOSFODNN7EXAMPLE")
+    assert !redacted.contains("eyJhbGciOiJIUzI1NiJ9")
+
+    // Idempotency: second pass mutates zero bytes.
+    let s2 = buf.items.slice_mut(0, buf.len())
+    let stats2 = redact_in_place(mut s2, RedactConfig.default())
+    assert stats2.bytes_redacted == 0
+    assert stats2.findings == 0
+}
+
+test "redact_in_place zero-alloc kernel runs with zero heap allocations" {
+    let buf = std.bytes.of_str("Authorization: Bearer topsecret123 https://u:pass@host/p")
+    let s = buf.items.slice_mut(0, buf.len())
+    let st = zero_alloc_prefix_redact_kernel(mut s)
+    assert st.findings == 2
+    let out = std.text.from_utf8_slice(buf.view_of())?
+    assert !out.contains("topsecret123")
+    assert !out.contains("pass@")
+}
+
+test "redact_in_place supports custom keys and Luhn-valid cards" {
+    let cfg = RedactConfig.default()
+    cfg.custom_keys.push("x_internal_pin")
+    let buf = std.bytes.of_str("x_internal_pin=987654 card=4111-1111-1111-1111")
+    let s = buf.items.slice_mut(0, buf.len())
+    let st = redact_in_place(mut s, cfg)
+    assert st.findings >= 2
+    let out = std.text.from_utf8_slice(buf.view_of())?
+    assert !out.contains("987654")
+    assert !out.contains("4111-1111-1111-1111")
+}

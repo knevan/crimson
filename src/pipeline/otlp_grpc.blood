@@ -1,0 +1,169 @@
+namespace crimson.pipeline
+
+/// HTTP/2 flow-control and stream bounds for the OTLP/gRPC receiver.
+@derive(Copy, Eq)
+pub struct OtlpGrpcLimits {
+    pub max_concurrent_streams: u32
+    pub max_in_flight_bytes: u64
+    pub max_message_bytes: u64
+}
+
+pub fn OtlpGrpcLimits.default() -> OtlpGrpcLimits {
+    OtlpGrpcLimits {
+        max_concurrent_streams: 128
+        max_in_flight_bytes: 16 * 1024 * 1024
+        max_message_bytes: 4 * 1024 * 1024
+    }
+}
+
+/// Maps canonical OTLP/gRPC full method paths to Crimson `SignalKind`.
+pub fn route_otlp_grpc_method(method_path: str) -> Option<crimson.core.SignalKind> {
+    match method_path {
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => .Some(.Traces)
+        "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => .Some(.Logs)
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => .Some(.Metrics)
+        _ => .None
+    }
+}
+
+/// Maps domain errors into official gRPC status codes via Blood's `grpc.Status`.
+pub fn error_to_grpc_status(err: crimson.core.Error) -> grpc.Status {
+    match err.kind {
+        .InvalidInput | .InvalidConfig => grpc.Status.invalid_argument(err.message)
+        .CapacityExceeded => grpc.Status.resource_exhausted(err.message)
+        .Unauthorized => grpc.Status.unauthenticated(err.message)
+        .Timeout => grpc.Status.deadline_exceeded(err.message)
+        .NotFound => grpc.Status.not_found(err.message)
+        .Transport | .Storage => grpc.Status.unavailable(err.message)
+    }
+}
+
+/// Connection-scoped HTTP/2 stream & GOAWAY state tracker for OTLP/gRPC.
+@derive(Copy, Eq)
+pub struct GrpcConnectionState {
+    pub limits: OtlpGrpcLimits
+    pub active_streams: u32
+    pub in_flight_bytes: u64
+    pub draining_goaway: bool
+}
+
+pub fn GrpcConnectionState.new(limits: OtlpGrpcLimits) -> GrpcConnectionState {
+    GrpcConnectionState {
+        limits: limits
+        active_streams: 0
+        in_flight_bytes: 0
+        draining_goaway: false
+    }
+}
+
+/// Initiates graceful `GOAWAY` shutdown; new streams are rejected with `UNAVAILABLE`.
+pub fn GrpcConnectionState.begin_goaway(mut state: GrpcConnectionState) {
+    state.draining_goaway = true
+}
+
+pub fn GrpcConnectionState.admit_stream(mut state: GrpcConnectionState, msg_bytes: u64) -> grpc.Status {
+    if state.draining_goaway {
+        return grpc.Status.unavailable("server is shutting down (GOAWAY sent)")
+    }
+    if msg_bytes > state.limits.max_message_bytes {
+        return grpc.Status.resource_exhausted("gRPC message exceeds max_message_bytes")
+    }
+    if state.active_streams >= state.limits.max_concurrent_streams {
+        return grpc.Status.resource_exhausted("HTTP/2 max_concurrent_streams exceeded")
+    }
+    if msg_bytes > state.limits.max_in_flight_bytes - state.in_flight_bytes {
+        return grpc.Status.resource_exhausted("HTTP/2 in-flight byte budget exceeded")
+    }
+    state.active_streams += 1
+    state.in_flight_bytes += msg_bytes
+    grpc.Status.ok()
+}
+
+pub fn GrpcConnectionState.release_stream(mut state: GrpcConnectionState, msg_bytes: u64) {
+    if state.active_streams > 0 {
+        state.active_streams -= 1
+    }
+    if msg_bytes >= state.in_flight_bytes {
+        state.in_flight_bytes = 0
+    } else {
+        state.in_flight_bytes -= msg_bytes
+    }
+}
+
+/// Validates and scrubs an OTLP/gRPC Export request payload, returning a `grpc.Status`.
+pub fn handle_otlp_grpc_export(
+    method_path: str,
+    payload: [u8],
+    auth: IngestAuthConfig,
+    authorization_header: Option<str>,
+    mut conn: GrpcConnectionState,
+    redact_config: RedactConfig,
+    mut scratch: WorkerScratch,
+) -> grpc.Status {
+    let _ = match route_otlp_grpc_method(method_path) {
+        .Some(sig) => sig
+        .None => return grpc.Status.unimplemented("unknown OTLP gRPC method")
+    }
+    verify_ingest_auth(auth, authorization_header) catch {
+        err => return error_to_grpc_status(err)
+    }
+    let admit = conn.admit_stream(payload.len())
+    if !admit.is_ok() {
+        return admit
+    }
+    defer conn.release_stream(payload.len())
+
+    let _ = validate_protobuf_wire(payload, conn.limits.max_message_bytes) catch {
+        err => return error_to_grpc_status(err)
+    }
+    scratch.decoded_body.clear()
+    for i in 0..payload.len() {
+        scratch.decoded_body.push(payload[i])
+    }
+    let mut_slice = scratch.decoded_body.items.slice_mut(0, payload.len())
+    let _ = redact_in_place(mut mut_slice, redact_config)
+    grpc.Status.ok()
+}
+
+test "OTLP gRPC routes services, maps statuses, enforces flow control, and respects GOAWAY" {
+    let pb: Vec<u8> = [0x0au8, 0x03, 97, 98, 99]
+    let auth = IngestAuthConfig.from_secret(.Some(std.Redacted.new("grpc-key")), false)
+    let conn = GrpcConnectionState.new(OtlpGrpcLimits.default())
+    let scratch = WorkerScratch.new(64)
+
+    let ok = handle_otlp_grpc_export(
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        pb.view_of(),
+        auth,
+        .Some("Bearer grpc-key"),
+        mut conn,
+        RedactConfig.default(),
+        mut scratch,
+    )
+    assert ok.is_ok()
+    assert conn.active_streams == 0
+    assert conn.in_flight_bytes == 0
+
+    let unauth = handle_otlp_grpc_export(
+        "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+        pb.view_of(),
+        auth,
+        .None,
+        mut conn,
+        RedactConfig.default(),
+        mut scratch,
+    )
+    assert unauth.code == .Unauthenticated
+
+    conn.begin_goaway()
+    let draining = handle_otlp_grpc_export(
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+        pb.view_of(),
+        auth,
+        .Some("Bearer grpc-key"),
+        mut conn,
+        RedactConfig.default(),
+        mut scratch,
+    )
+    assert draining.code == .Unavailable
+}

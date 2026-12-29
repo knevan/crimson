@@ -1,0 +1,183 @@
+namespace crimson.pipeline
+
+/// Log drop filter rule evaluated before telemetry enters the queue.
+pub struct LogDropRule {
+    pub service_exact: Option<str>
+    pub max_severity_to_drop: Option<crimson.core.Severity>
+    pub contains_substring: Option<str>
+}
+
+/// Metadata inspected by the log filter.
+pub struct LogFilterInput {
+    pub service: str
+    pub severity: crimson.core.Severity
+    pub body: str
+}
+
+/// Tail-aware trace sampling rule evaluated per trace summary.
+@derive(Copy, Eq)
+pub struct SamplingConfig {
+    /// Always keep traces containing any error span.
+    pub keep_errors: bool
+    /// Always keep traces whose max span duration meets or exceeds this threshold.
+    pub slow_threshold_ns: u64
+    /// Always keep traces flagged with a forced-keep attribute (`crimson.keep=true`).
+    pub keep_tagged: bool
+    /// Deterministic sampling rate in basis points (0..=10000; 10000 = 100% kept).
+    pub normal_rate_bps: u16
+}
+
+/// Decision returned by the tail-aware trace sampler.
+@derive(Copy, Eq)
+pub enum SampleDecision {
+    KeepError
+    KeepSlow
+    KeepTagged
+    KeepSampled
+    DropSampled
+}
+
+pub fn SampleDecision.is_kept(d: SampleDecision) -> bool {
+    d != .DropSampled
+}
+
+/// Trace summary attributes inspected by `evaluate_sampling`.
+@derive(Copy, Eq)
+pub struct TraceSampleInput {
+    pub trace_id: crimson.core.TraceId
+    pub has_error: bool
+    pub max_duration_ns: u64
+    pub force_keep_tagged: bool
+}
+
+pub fn SamplingConfig.default() -> SamplingConfig {
+    SamplingConfig {
+        keep_errors: true
+        slow_threshold_ns: 500_000_000
+        keep_tagged: true
+        normal_rate_bps: 1000
+    }
+}
+
+pub fn SamplingConfig.validate(config: SamplingConfig) fails { crimson.core.Error } {
+    if config.normal_rate_bps > 10000 {
+        fail crimson.core.Error.invalid_config("normal_rate_bps must be in 0..=10000")
+    }
+}
+
+priv fn sev_order(s: crimson.core.Severity) -> u8 {
+    match s {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Fatal => 5
+    }
+}
+
+/// Returns `true` if the log record matches any drop rule and should be discarded pre-queue.
+pub fn should_drop_log(input: LogFilterInput, rules: [LogDropRule]) -> bool {
+    for i in 0..rules.len() {
+        let matched = true
+        if rules[i].service_exact is .Some(svc) {
+            if input.service != svc {
+                matched = false
+            }
+        }
+        if matched {
+            if rules[i].max_severity_to_drop is .Some(max_sev) {
+                if sev_order(input.severity) > sev_order(max_sev) {
+                    matched = false
+                }
+            }
+        }
+        if matched {
+            if rules[i].contains_substring is .Some(sub) {
+                if !input.body.contains(sub) {
+                    matched = false
+                }
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic, order-independent 64-bit mix over `TraceId` so every span of
+/// the same trace receives an identical sampling decision.
+@overflow(wrap)
+pub fn trace_sample_bucket_bps(trace_id: crimson.core.TraceId) -> u16 {
+    let x = trace_id.hi ^ trace_id.lo
+    // SplitMix64 finalizer (wrap-safe) mapped to 0..10000 basis points.
+    let h = x ^ (x >> 30)
+    let h2 = h * 0xbf58476d1ce4e5b9
+    let h3 = h2 ^ (h2 >> 27)
+    let h4 = h3 * 0x94d049bb133111eb
+    let h5 = h4 ^ (h4 >> 31)
+    (h5 % 10000).to_u16()
+}
+
+/// Tail-aware trace sampler preserving errors, slow traces, and tagged traces,
+/// and deterministically hash-sampling remaining traffic.
+pub fn evaluate_sampling(config: SamplingConfig, input: TraceSampleInput) -> SampleDecision {
+    if config.keep_errors && input.has_error {
+        return .KeepError
+    }
+    if config.slow_threshold_ns > 0 && input.max_duration_ns >= config.slow_threshold_ns {
+        return .KeepSlow
+    }
+    if config.keep_tagged && input.force_keep_tagged {
+        return .KeepTagged
+    }
+    if config.normal_rate_bps >= 10000 {
+        return .KeepSampled
+    }
+    if config.normal_rate_bps == 0 {
+        return .DropSampled
+    }
+    let bucket = trace_sample_bucket_bps(input.trace_id)
+    if bucket < config.normal_rate_bps {
+        .KeepSampled
+    } else {
+        .DropSampled
+    }
+}
+
+test "log drop rules match service, severity, and substring" {
+    let rules = [
+        LogDropRule {
+            service_exact: .Some("healthcheck")
+            max_severity_to_drop: .Some(.Info)
+            contains_substring: .Some("GET /health")
+        }
+    ]
+    assert should_drop_log(
+        LogFilterInput { service: "healthcheck", severity: .Info, body: "200 GET /health" },
+        rules,
+    )
+    assert !should_drop_log(
+        LogFilterInput { service: "healthcheck", severity: .Error, body: "500 GET /health" },
+        rules,
+    )
+    assert !should_drop_log(
+        LogFilterInput { service: "payments", severity: .Info, body: "200 GET /health" },
+        rules,
+    )
+}
+
+test "tail-aware sampling retains errors, slow spans, tagged traces, and is deterministic" {
+    let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+    let cfg = SamplingConfig.default()
+    cfg.validate()?
+
+    assert evaluate_sampling(cfg, TraceSampleInput { trace_id: tid, has_error: true, max_duration_ns: 1, force_keep_tagged: false }) == .KeepError
+    assert evaluate_sampling(cfg, TraceSampleInput { trace_id: tid, has_error: false, max_duration_ns: 600_000_000, force_keep_tagged: false }) == .KeepSlow
+    assert evaluate_sampling(cfg, TraceSampleInput { trace_id: tid, has_error: false, max_duration_ns: 100, force_keep_tagged: true }) == .KeepTagged
+
+    let d1 = evaluate_sampling(cfg, TraceSampleInput { trace_id: tid, has_error: false, max_duration_ns: 100, force_keep_tagged: false })
+    let d2 = evaluate_sampling(cfg, TraceSampleInput { trace_id: tid, has_error: false, max_duration_ns: 100, force_keep_tagged: false })
+    assert d1 == d2
+}

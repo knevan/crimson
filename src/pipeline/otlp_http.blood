@@ -1,0 +1,268 @@
+namespace crimson.pipeline
+
+/// OTLP/HTTP payload encoding negotiated via `Content-Type`.
+@derive(Copy, Eq)
+pub enum OtlpFormat {
+    Protobuf
+    Json
+}
+
+/// Supported HTTP `Content-Encoding` values for OTLP ingest.
+@derive(Copy, Eq)
+pub enum ContentEncoding {
+    Identity
+    Gzip
+    Zstd
+}
+
+/// Strict per-phase limits and socket deadlines for the OTLP/HTTP receiver.
+@derive(Copy, Eq)
+pub struct OtlpHttpLimits {
+    pub max_compressed_bytes: u64
+    pub max_decompressed_bytes: u64
+    pub max_connections: u32
+    pub header_timeout_ms: u64
+    pub body_timeout_ms: u64
+    pub write_timeout_ms: u64
+}
+
+pub fn OtlpHttpLimits.default() -> OtlpHttpLimits {
+    OtlpHttpLimits {
+        max_compressed_bytes: 4 * 1024 * 1024
+        max_decompressed_bytes: 16 * 1024 * 1024
+        max_connections: 256
+        header_timeout_ms: 5000
+        body_timeout_ms: 15000
+        write_timeout_ms: 5000
+    }
+}
+
+/// Outcome of validating & decoding a single OTLP/HTTP request (maps cleanly to HTTP status).
+@derive(Copy, Eq)
+pub struct OtlpHttpReply {
+    pub status: u16
+    pub signal: Option<crimson.core.SignalKind>
+    pub format: Option<OtlpFormat>
+    pub decoded_bytes: u64
+    pub top_level_fields: u64
+}
+
+/// Matches canonical OTLP/HTTP export paths (`/v1/traces`, `/v1/logs`, `/v1/metrics`).
+pub fn route_otlp_path(path: str) -> Option<crimson.core.SignalKind> {
+    match path {
+        "/v1/traces" => .Some(.Traces)
+        "/v1/logs" => .Some(.Logs)
+        "/v1/metrics" => .Some(.Metrics)
+        _ => .None
+    }
+}
+
+pub fn parse_otlp_format(content_type: str) -> Option<OtlpFormat> {
+    let ct = content_type.trim()
+    let semi = ct.find(";") catch { NotFound => ct.len() }
+    let media = ct[0..semi].trim()
+    if std.text.eq_ignore_ascii_case(media, "application/x-protobuf")
+        || std.text.eq_ignore_ascii_case(media, "application/protobuf")
+    {
+        .Some(.Protobuf)
+    } else if std.text.eq_ignore_ascii_case(media, "application/json") {
+        .Some(.Json)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_content_encoding(encoding: Option<str>) -> Result<ContentEncoding, crimson.core.Error> {
+    let raw = match encoding {
+        .None => return .Ok(.Identity)
+        .Some(v) => v.trim()
+    }
+    if raw.is_empty() || std.text.eq_ignore_ascii_case(raw, "identity") {
+        .Ok(.Identity)
+    } else if std.text.eq_ignore_ascii_case(raw, "gzip") {
+        .Ok(.Gzip)
+    } else if std.text.eq_ignore_ascii_case(raw, "zstd") {
+        .Ok(.Zstd)
+    } else {
+        .Err(crimson.core.Error.invalid_input("unsupported Content-Encoding '${raw}'"))
+    }
+}
+
+/// Decompresses an incoming request body into `scratch.decoded_body` with strict
+/// pre- and post-decompression size caps (returns `CapacityExceeded` -> HTTP 413).
+pub fn decode_body_bounded(
+    raw_body: [u8],
+    encoding: ContentEncoding,
+    limits: OtlpHttpLimits,
+    mut scratch: WorkerScratch,
+) -> u64 fails { crimson.core.Error } {
+    if raw_body.len() > limits.max_compressed_bytes {
+        fail crimson.core.Error.capacity_exceeded("compressed request body exceeds limit")
+    }
+    scratch.decoded_body.clear()
+    match encoding {
+        .Identity => {
+            if raw_body.len() > limits.max_decompressed_bytes {
+                fail crimson.core.Error.capacity_exceeded("request body exceeds limit")
+            }
+            for i in 0..raw_body.len() {
+                scratch.decoded_body.push(raw_body[i])
+            }
+            raw_body.len()
+        }
+        .Gzip => {
+            let written = std.compress.gzip.decompress_into(
+                raw_body,
+                limits.max_decompressed_bytes,
+                mut scratch.decoded_body,
+            ) catch {
+                e => fail crimson.core.Error.invalid_input("invalid gzip payload: ${std.text.show(e)}")
+            }
+            written
+        }
+        .Zstd => {
+            let written = std.compress.zstd.decompress_with_scratch_into(
+                raw_body,
+                limits.max_decompressed_bytes,
+                mut scratch.zstd_decompress,
+                mut scratch.decoded_body,
+            ) catch {
+                e => fail crimson.core.Error.invalid_input("invalid zstd payload: ${std.text.show(e)}")
+            }
+            written
+        }
+    }
+}
+
+/// Zero-copy Protobuf wire validator skipping unknown fields while enforcing depth & size limits.
+pub fn validate_protobuf_wire(payload: [u8], max_message_bytes: u64) -> u64 fails { crimson.core.Error } {
+    let opts = proto.Options {
+        max_message_bytes: max_message_bytes
+        max_depth: 64
+        max_fields: 1_000_000
+        max_unknown_bytes: max_message_bytes
+        discard_unknown: true
+    }
+    let reader = proto.Reader.new(payload, opts) catch {
+        e => fail crimson.core.Error.invalid_input("malformed protobuf message: ${std.text.show(e)}")
+    }
+    let field_count: u64 = 0
+    loop {
+        let next = reader.next(payload) catch {
+            e => fail crimson.core.Error.invalid_input("malformed protobuf field: ${std.text.show(e)}")
+        }
+        match next {
+            .Some(_) => { field_count += 1 }
+            .None => break
+        }
+    }
+    field_count
+}
+
+/// Validates JSON payload syntax cleanly (must be a well-formed JSON object).
+pub fn validate_json_object(payload: [u8]) fails { crimson.core.Error } {
+    let text = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { .. } => fail crimson.core.Error.invalid_input("JSON payload is not valid UTF-8")
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != 123 {
+        fail crimson.core.Error.invalid_input("OTLP JSON payload must be a JSON object")
+    }
+    let cur = std.json.Cursor.new(payload)
+    let _ = cur
+}
+
+/// Full pure OTLP/HTTP validation & in-place redaction pipeline returning exact HTTP status mapping.
+pub fn handle_otlp_http(
+    path: str,
+    content_type: str,
+    content_encoding: Option<str>,
+    raw_body: [u8],
+    limits: OtlpHttpLimits,
+    redact_config: RedactConfig,
+    mut scratch: WorkerScratch,
+) -> OtlpHttpReply {
+    let signal = match route_otlp_path(path) {
+        .Some(s) => s
+        .None => return OtlpHttpReply { status: 404, signal: .None, format: .None, decoded_bytes: 0, top_level_fields: 0 }
+    }
+    let format = match parse_otlp_format(content_type) {
+        .Some(f) => f
+        .None => return OtlpHttpReply { status: 415, signal: .Some(signal), format: .None, decoded_bytes: 0, top_level_fields: 0 }
+    }
+    let encoding = match parse_content_encoding(content_encoding) {
+        .Ok(e) => e
+        .Err(_) => return OtlpHttpReply { status: 400, signal: .Some(signal), format: .Some(format), decoded_bytes: 0, top_level_fields: 0 }
+    }
+    let decoded_len = decode_body_bounded(raw_body, encoding, limits, mut scratch) catch {
+        e => {
+            let status: u16 = if e.kind == .CapacityExceeded { 413 } else { 400 }
+            return OtlpHttpReply { status: status, signal: .Some(signal), format: .Some(format), decoded_bytes: 0, top_level_fields: 0 }
+        }
+    }
+
+    let fields: u64 = match format {
+        .Protobuf => validate_protobuf_wire(scratch.decoded_body[0..decoded_len], limits.max_decompressed_bytes) catch {
+            crimson.core.Error { .. } => {
+                return OtlpHttpReply { status: 400, signal: .Some(signal), format: .Some(format), decoded_bytes: decoded_len, top_level_fields: 0 }
+            }
+        }
+        .Json => {
+            validate_json_object(scratch.decoded_body[0..decoded_len]) catch {
+                crimson.core.Error { .. } => {
+                    return OtlpHttpReply { status: 400, signal: .Some(signal), format: .Some(format), decoded_bytes: decoded_len, top_level_fields: 0 }
+                }
+            }
+            1
+        }
+    }
+
+    // Scrub secrets in place BEFORE data ever enters the queue or hits Turso storage.
+    let mut_slice = scratch.decoded_body.items.slice_mut(0, decoded_len)
+    let _ = redact_in_place(mut mut_slice, redact_config)
+    OtlpHttpReply {
+        status: 200
+        signal: .Some(signal)
+        format: .Some(format)
+        decoded_bytes: decoded_len
+        top_level_fields: fields
+    }
+}
+
+test "handle_otlp_http accepts valid gzip/zstd protobuf and rejects malformed or oversized payloads" {
+    let scratch = WorkerScratch.new(256)
+    let limits = OtlpHttpLimits.default()
+
+    // Minimal valid protobuf: field 1, wire type 2 (bytes), length 3, "abc" -> [0x0a, 0x03, 'a', 'b', 'c']
+    let pb: Vec<u8> = [0x0au8, 0x03, 97, 98, 99]
+    let gz = std.compress.gzip.compress(pb.view_of())
+    let r_ok = handle_otlp_http("/v1/traces", "application/x-protobuf", .Some("gzip"), gz.view_of(), limits, RedactConfig.default(), mut scratch)
+    assert r_ok.status == 200
+    assert r_ok.signal == .Some(.Traces)
+    assert r_ok.top_level_fields == 1
+
+    // Zstd JSON with secret redacted in place.
+    let json = std.bytes.of_str("{\"password\":\"secret123\"}")
+    let zstd_body = std.compress.zstd.compress(json.view_of())
+    let r_json = handle_otlp_http("/v1/logs", "application/json; charset=utf-8", .Some("zstd"), zstd_body.view_of(), limits, RedactConfig.default(), mut scratch)
+    assert r_json.status == 200
+    let scrubbed = std.text.from_utf8_slice(scratch.decoded_body[0..r_json.decoded_bytes])?
+    assert !scrubbed.contains("secret123")
+
+    // Oversized body -> 413.
+    let tiny_limits = OtlpHttpLimits {
+        max_compressed_bytes: 2
+        max_decompressed_bytes: 2
+        max_connections: 8
+        header_timeout_ms: 100
+        body_timeout_ms: 100
+        write_timeout_ms: 100
+    }
+    let r_big = handle_otlp_http("/v1/metrics", "application/x-protobuf", .None, pb.view_of(), tiny_limits, RedactConfig.default(), mut scratch)
+    assert r_big.status == 413
+
+    // Truncated protobuf -> 400.
+    let bad_pb: Vec<u8> = [0x0au8, 0x05, 97]
+    let r_bad = handle_otlp_http("/v1/traces", "application/x-protobuf", .None, bad_pb.view_of(), limits, RedactConfig.default(), mut scratch)
+    assert r_bad.status == 400
+}

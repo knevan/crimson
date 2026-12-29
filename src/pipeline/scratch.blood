@@ -1,0 +1,93 @@
+namespace crimson.pipeline
+
+/// Reusable per-worker scratch buffers preventing per-request heap allocations
+/// across decompression, validation, secret redaction, and Zstd recompression.
+pub struct WorkerScratch {
+    pub raw_body: Vec<u8>
+    pub decoded_body: Vec<u8>
+    pub recompressed_body: Vec<u8>
+    pub deflate_scratch: std.compress.deflate.CompressScratch
+    pub zstd_compress: std.compress.zstd.CompressScratch
+    pub zstd_decompress: std.compress.zstd.DecompressScratch
+}
+
+pub fn WorkerScratch.new(initial_capacity: u64) -> WorkerScratch {
+    WorkerScratch {
+        raw_body: Vec.with_capacity<u8>(initial_capacity)
+        decoded_body: Vec.with_capacity<u8>(initial_capacity)
+        recompressed_body: Vec.with_capacity<u8>(initial_capacity)
+        deflate_scratch: std.compress.deflate.CompressScratch.new()
+        zstd_compress: std.compress.zstd.CompressScratch.new()
+        zstd_decompress: std.compress.zstd.DecompressScratch.new()
+    }
+}
+
+pub fn WorkerScratch.reset(mut s: WorkerScratch) {
+    s.raw_body.clear()
+    s.decoded_body.clear()
+    s.recompressed_body.clear()
+}
+
+/// Zero-allocation in-place ASCII byte lowercase helper for hot-path header/key scans.
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Zero-allocation case-insensitive ASCII slice equality check.
+pub fn eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation substring check over raw byte slices.
+pub fn bytes_starts_with(haystack: [u8], offset: u64, needle: [u8]) -> bool {
+    if offset > haystack.len() || needle.len() > haystack.len() - offset {
+        return false
+    }
+    for i in 0..needle.len() {
+        if haystack[offset + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation case-insensitive prefix match at `offset`.
+pub fn bytes_starts_with_ci(haystack: [u8], offset: u64, needle: [u8]) -> bool {
+    if offset > haystack.len() || needle.len() > haystack.len() - offset {
+        return false
+    }
+    for i in 0..needle.len() {
+        if ascii_lower_byte(haystack[offset + i]) != ascii_lower_byte(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_kernel(buf: [u8], needle: [u8]) -> bool {
+    eq_ascii_ci(buf, needle) || bytes_starts_with_ci(buf, 0, needle)
+}
+
+test "WorkerScratch resets cleanly and byte kernels run with zero heap allocations" {
+    let s = WorkerScratch.new(64)
+    s.raw_body.push(1u8)
+    s.decoded_body.push(2u8)
+    s.recompressed_body.push(3u8)
+    s.reset()
+    assert s.raw_body.is_empty()
+    assert s.decoded_body.is_empty()
+    assert s.recompressed_body.is_empty()
+
+    assert zero_alloc_scan_kernel("Authorization", "authorization")
+    assert zero_alloc_scan_kernel("Bearer abc", "bearer ")
+    assert !zero_alloc_scan_kernel("Content-Type", "authorization")
+}

@@ -1,0 +1,115 @@
+namespace crimson.pipeline
+
+/// Canonical log record extracted from a Loki push request (`POST /loki/api/v1/push`).
+pub struct ExtractedLokiLog {
+    pub service: str
+    pub severity: crimson.core.Severity
+    pub trace_id: Option<crimson.core.TraceId>
+    pub body: str
+}
+
+/// Maps Loki / logfmt level strings into Crimson's normalized `Severity`.
+pub fn parse_loki_severity(level: str) -> crimson.core.Severity {
+    let l = std.text.ascii_lower_str(level.trim())
+    if l == "trace" {
+        .Trace
+    } else if l == "debug" {
+        .Debug
+    } else if l == "warn" || l == "warning" {
+        .Warn
+    } else if l == "error" || l == "err" {
+        .Error
+    } else if l == "fatal" || l == "critical" || l == "panic" {
+        .Fatal
+    } else {
+        .Info
+    }
+}
+
+priv fn extract_kv_value(line: str, key: str) -> Option<str> {
+    let prefix = "${key}="
+    let at = line.find(prefix) catch { NotFound => return .None }
+    let start = at + prefix.len()
+    let end = start
+    while end < line.len() {
+        let b = line.byte(end)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 34 {
+            break
+        }
+        end += 1
+    }
+    if end > start { .Some(line[start..end].clone()) } else { .None }
+}
+
+/// Extracts canonical `service`, `severity`, and optional 32-hex `trace_id` from a Loki log line.
+pub fn extract_loki_fields(default_service: str, line: str) -> ExtractedLokiLog {
+    let service = extract_kv_value(line, "service") ?? default_service.clone()
+    let level_raw = extract_kv_value(line, "level") ?? "info"
+    let trace_id: Option<crimson.core.TraceId> = match extract_kv_value(line, "trace_id") {
+        .Some(hex) => match try crimson.core.TraceId.from_hex(hex) {
+            .Ok(tid) => .Some(tid)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+    ExtractedLokiLog {
+        service: service
+        severity: parse_loki_severity(level_raw)
+        trace_id: trace_id
+        body: line.clone()
+    }
+}
+
+/// Validates a Loki JSON push payload (`{"streams":[...]}`) and scrubs secrets in place.
+pub fn handle_loki_push_json(
+    mut body: [u8],
+    redact_config: RedactConfig,
+) -> u64 fails { crimson.core.Error } {
+    validate_json_object(body)?
+    let text = std.text.from_utf8_slice(body) catch {
+        std.Malformed { .. } => fail crimson.core.Error.invalid_input("Loki JSON payload is not valid UTF-8")
+    }
+    if !text.contains("\"streams\"") {
+        fail crimson.core.Error.invalid_input("Loki JSON push missing 'streams' field")
+    }
+    let st = redact_in_place(mut body, redact_config)
+    st.findings
+}
+
+/// Decompresses and validates a Snappy-Protobuf Loki push payload (`application/x-protobuf`).
+pub fn handle_loki_push_proto(
+    snappy_body: [u8],
+    max_decompressed_bytes: u64,
+    mut snappy_scratch: snappy.DecompressScratch,
+    redact_config: RedactConfig,
+    mut out_buf: Vec<u8>,
+) -> u64 fails { crimson.core.Error } {
+    out_buf.clear()
+    let decoded_len = snappy.decompress_with_scratch_into(
+        snappy_body,
+        max_decompressed_bytes,
+        mut snappy_scratch,
+        mut out_buf,
+    ) catch {
+        e => fail crimson.core.Error.invalid_input("invalid Snappy Loki payload: ${std.text.show(e)}")
+    }
+    let fields = validate_protobuf_wire(out_buf[0..decoded_len], max_decompressed_bytes)?
+    let mut_slice = out_buf.items.slice_mut(0, decoded_len)
+    let _ = redact_in_place(mut mut_slice, redact_config)
+    fields
+}
+
+test "Loki field extraction parses service, level, and valid trace_id" {
+    let tid = "0123456789abcdef0011223344556677"
+    let rec = extract_loki_fields("fallback-svc", "level=error service=checkout trace_id=${tid} msg=timeout")
+    assert rec.service == "checkout"
+    assert rec.severity == .Error
+    assert rec.trace_id == .Some(crimson.core.TraceId.from_hex(tid)?)
+
+    let json_buf = std.bytes.of_str("{\"streams\":[{\"stream\":{\"app\":\"api\"},\"values\":[[\"1\",\"token=abc123secret\"]]}]}")
+    let mut_json = json_buf.items.slice_mut(0, json_buf.len())
+    let findings = handle_loki_push_json(mut mut_json, RedactConfig.default())?
+    assert findings >= 1
+    let scrubbed = std.text.from_utf8_slice(json_buf.view_of())?
+    assert !scrubbed.contains("abc123secret")
+}

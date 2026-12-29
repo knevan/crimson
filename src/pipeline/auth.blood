@@ -1,0 +1,152 @@
+namespace crimson.pipeline
+
+/// Security policy controlling ingest authentication before reading request bodies.
+pub struct IngestAuthConfig {
+    /// Expected SHA-256 digest of the configured ingest key (32 bytes), when auth is enabled.
+    pub expected_key_sha256: Option<[u8; 32]>
+    /// Explicitly allow unauthenticated bind on non-loopback interfaces (unsafe override).
+    pub allow_insecure_non_loopback: bool
+}
+
+pub fn IngestAuthConfig.from_secret(key: Option<std.Redacted<str>>, allow_insecure: bool) -> IngestAuthConfig {
+    let digest: Option<[u8; 32]> = match key {
+        .Some(secret) => {
+            let owned = secret.expose().to_owned()
+            if owned.is_empty() {
+                .None
+            } else {
+                .Some(std.crypto.sha256(owned))
+            }
+        }
+        .None => .None
+    }
+    IngestAuthConfig {
+        expected_key_sha256: digest
+        allow_insecure_non_loopback: allow_insecure
+    }
+}
+
+/// Returns `true` for standard loopback host literals.
+pub fn is_loopback_host(host: str) -> bool {
+    let h = host.trim()
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Refuses non-loopback binds without ingest authentication unless explicitly overridden.
+pub fn validate_bind_auth(host: str, config: IngestAuthConfig) fails { crimson.core.Error } {
+    if !is_loopback_host(host) && config.expected_key_sha256.is_none() && !config.allow_insecure_non_loopback {
+        fail crimson.core.Error.invalid_config(
+            "refusing to bind ingest listener on non-loopback host '${host}' without ingest auth key"
+        )
+    }
+}
+
+priv fn extract_bearer_or_basic(header_value: str) -> Option<str> {
+    let trimmed = header_value.trim()
+    if trimmed.len() > 7 && bytes_starts_with_ci(trimmed, 0, "bearer ") {
+        let tok = trimmed[7..trimmed.len()].trim()
+        if tok.is_empty() { .None } else { .Some(tok.clone()) }
+    } else if trimmed.len() > 6 && bytes_starts_with_ci(trimmed, 0, "basic ") {
+        let b64 = trimmed[6..trimmed.len()].trim()
+        let decoded = std.enc.base64_decode_vec(b64, std.enc.Base64.Standard) catch {
+            std.Malformed { .. } => return .None
+        }
+        let text = std.text.from_utf8(decoded) catch {
+            std.Malformed { .. } => return .None
+        }
+        // Accept `user:key` or plain `key` in Basic credentials.
+        let colon = text.find(":") catch { NotFound => return .Some(text) }
+        let pass = text[(colon + 1)..text.len()].clone()
+        if pass.is_empty() { .None } else { .Some(pass) }
+    } else {
+        .None
+    }
+}
+
+/// Verifies an `Authorization` header against the configured key using constant-time SHA-256 comparison.
+/// Safe to execute before reading the request body.
+pub fn verify_ingest_auth(
+    config: IngestAuthConfig,
+    authorization_header: Option<str>,
+) fails { crimson.core.Error } {
+    let expected = match config.expected_key_sha256 {
+        .Some(d) => d
+        .None => return
+    }
+    let header = match authorization_header {
+        .Some(h) => h
+        .None => fail crimson.core.Error.unauthorized("missing Authorization header for telemetry ingest")
+    }
+    let candidate = match extract_bearer_or_basic(header) {
+        .Some(c) => c
+        .None => fail crimson.core.Error.unauthorized("invalid Authorization scheme; expected Bearer or Basic")
+    }
+    let candidate_digest = std.crypto.sha256(candidate)
+    if !std.crypto.ct_eq_fixed(expected, candidate_digest) {
+        fail crimson.core.Error.unauthorized("invalid ingest authentication key")
+    }
+}
+
+/// Per-key / per-IP GCRA rate limiter backed by Blood's `ratelimit.KeyedLimiter`.
+pub struct IngestRateLimiter {
+    pub inner: ratelimit.KeyedLimiter<str>
+}
+
+pub fn IngestRateLimiter.new(
+    requests_per_second: u64,
+    burst: u64,
+    max_keys: u64,
+) -> IngestRateLimiter fails { crimson.core.Error } {
+    if requests_per_second == 0 || burst == 0 {
+        fail crimson.core.Error.invalid_config("rate limiter requests_per_second and burst must be > 0")
+    }
+    let cfg = ratelimit.KeyedConfig {
+        rate: ratelimit.Rate.per_second(requests_per_second)
+        burst: burst
+        max_keys: max_keys
+        shards: 0
+    }
+    let inner = ratelimit.KeyedLimiter.new<str>(cfg) catch {
+        e => fail crimson.core.Error.invalid_config("invalid rate limiter config: ${std.text.show(e)}")
+    }
+    IngestRateLimiter { inner: inner }
+}
+
+/// Checks whether `client_key` (API key or IP) is allowed at monotonic `now_ns`.
+pub fn IngestRateLimiter.allow(
+    mut limiter: IngestRateLimiter,
+    client_key: str,
+    now_ns: u64,
+) -> bool fails { crimson.core.Error } {
+    limiter.inner.allow(client_key, now_ns) catch {
+        e => fail crimson.core.Error.capacity_exceeded("rate limiter rejected key: ${std.text.show(e)}")
+    }
+}
+
+test "ingest auth verifies Bearer and Basic keys in constant time and guards non-loopback binds" {
+    let secret = std.Redacted.new("crimson-live-key-42")
+    let cfg = IngestAuthConfig.from_secret(.Some(secret), false)
+
+    verify_ingest_auth(cfg, .Some("Bearer crimson-live-key-42"))?
+    let basic_val = std.enc.base64_str("otlp:crimson-live-key-42", std.enc.Base64.Standard)
+    verify_ingest_auth(cfg, .Some("Basic ${basic_val}"))?
+
+    assert (try verify_ingest_auth(cfg, .None)).is_err()
+    assert (try verify_ingest_auth(cfg, .Some("Bearer wrong-key"))).is_err()
+
+    let no_auth = IngestAuthConfig.from_secret(.None, false)
+    validate_bind_auth("127.0.0.1", no_auth)?
+    assert (try validate_bind_auth("0.0.0.0", no_auth)).is_err()
+    validate_bind_auth("0.0.0.0", IngestAuthConfig.from_secret(.None, true))?
+}
+
+test "IngestRateLimiter enforces per-key burst and refills over time" {
+    let lim = IngestRateLimiter.new(10, 2, 1024)?
+    assert lim.allow("ip-1", 0)?
+    assert lim.allow("ip-1", 0)?
+    assert !lim.allow("ip-1", 0)?
+    // Different key has independent budget.
+    assert lim.allow("ip-2", 0)?
+    // After 200ms at 10 req/s, at least one token refills.
+    assert lim.allow("ip-1", 200_000_000)?
+}
