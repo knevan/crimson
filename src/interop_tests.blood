@@ -1,6 +1,6 @@
 namespace crimson.tests.e2e
 
-test "e2e wire interop: OTLP HTTP, gRPC, Prometheus, Loki, Turso Hrana v3, Grafana, and MCP" {
+test "e2e wire interop: OTLP HTTP, gRPC, Prometheus, Loki, TursoDB config, Grafana, and MCP" {
     let scratch = crimson.pipeline.WorkerScratch.new(512)
 
     // 1. OTLP/HTTP gzip protobuf trace ingest.
@@ -37,25 +37,17 @@ test "e2e wire interop: OTLP HTTP, gRPC, Prometheus, Loki, Turso Hrana v3, Grafa
     assert crimson.pipeline.handle_loki_push_json(mut loki_slice, crimson.pipeline.RedactConfig.default())? >= 1
     assert !(std.text.from_utf8_slice(loki_buf.view_of())?).contains("secretXYZ123")
 
-    // 4. Turso Hrana v3 HTTP pipeline request via http.Client.Stub.
-    let turso_cfg = crimson.db.turso.ConnectionConfig {
-        mode: .Remote
-        local_path: ""
-        remote_url: "libsql://e2e-db.turso.io"
-        auth_token_env: "TURSO_AUTH_TOKEN"
-        auth_token: .Some(std.Redacted.new("e2e-jwt-secret"))
-        protocol: .HranaHttpV3
-        sync_interval_ms: 0
-        request_timeout_ms: 2000
-    }
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post(
-            "/v3/pipeline",
-            200,
-            "{\"baton\":\"b-e2e\",\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"affected_row_count\":1}}}]}",
-        )
-        assert crimson.db.turso.hrana_health_check(turso_cfg)?
-    }
+    // 4. Local TursoDB MVCC & self-hosted --sync-server configuration validation.
+    let turso_local = crimson.db.turso.ConnectionConfig.local("./data/crimson.db")
+    turso_local.validate()?
+    assert turso_local.mvcc_enabled
+    let turso_sync = crimson.db.turso.ConnectionConfig.local_with_sync_server(
+        "./data/crimson.db",
+        "http://127.0.0.1:8080",
+        "TURSO_SYNC_TOKEN",
+        5000,
+    )
+    turso_sync.validate()?
 
     // 5. Grafana query API formatting + SSE framing + MCP prompt-injection framing.
     assert crimson.server.classify_api_route("GET", "/api/v1/query") == .PromInstantQuery

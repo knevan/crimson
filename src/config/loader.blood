@@ -101,9 +101,9 @@ priv fn parse_db_table(
     let entries = table_entries(move v, source, "db")?
     let mode: crimson.db.turso.Mode = .Local
     let local_path = "./data/crimson.db"
-    let remote_url = ""
+    let sync_server_url = ""
     let auth_token_env = ""
-    let protocol: crimson.db.turso.WireProtocol = .HranaHttpV3
+    let mvcc_enabled = true
     let sync_interval_ms: u64 = 0
     let request_timeout_ms: u64 = 5000
 
@@ -115,30 +115,19 @@ priv fn parse_db_table(
             let raw = as_str(val, source, path)?
             if raw == "local" {
                 mode = .Local
-            } else if raw == "remote" {
-                mode = .Remote
-            } else if raw == "embedded_replica" {
-                mode = .EmbeddedReplica
+            } else if raw == "local_with_sync_server" {
+                mode = .LocalWithSyncServer
             } else {
-                fail cfg_err(source, path, "expected 'local', 'remote', or 'embedded_replica'")
+                fail cfg_err(source, path, "expected 'local' or 'local_with_sync_server'")
             }
         } else if k == "local_path" {
             local_path = as_str(val, source, path)?
-        } else if k == "remote_url" {
-            remote_url = as_str(val, source, path)?
+        } else if k == "sync_server_url" {
+            sync_server_url = as_str(val, source, path)?
         } else if k == "auth_token_env" {
             auth_token_env = as_str(val, source, path)?
-        } else if k == "protocol" {
-            let raw = as_str(val, source, path)?
-            if raw == "hrana_http_v2" {
-                protocol = .HranaHttpV2
-            } else if raw == "hrana_http_v3" {
-                protocol = .HranaHttpV3
-            } else if raw == "hrana_ws" {
-                protocol = .HranaWebSocket
-            } else {
-                fail cfg_err(source, path, "expected 'hrana_http_v2', 'hrana_http_v3', or 'hrana_ws'")
-            }
+        } else if k == "mvcc_enabled" {
+            mvcc_enabled = as_bool(val, source, path)?
         } else if k == "sync_interval_ms" {
             sync_interval_ms = as_u64(val, source, path)?
         } else if k == "request_timeout_ms" {
@@ -151,10 +140,10 @@ priv fn parse_db_table(
     crimson.db.turso.ConnectionConfig {
         mode: mode
         local_path: local_path
-        remote_url: remote_url
+        sync_server_url: sync_server_url
         auth_token_env: auth_token_env.clone()
         auth_token: resolve_secret(env_snap, auth_token_env)
-        protocol: protocol
+        mvcc_enabled: mvcc_enabled
         sync_interval_ms: sync_interval_ms
         request_timeout_ms: request_timeout_ms
     }
@@ -462,10 +451,12 @@ retention_days = 30
 ingest_token_env = "CRIMSON_INGEST_TOKEN"
 
 [db]
-mode = "remote"
-remote_url = "https://demo.turso.io"
-auth_token_env = "TURSO_AUTH_TOKEN"
-protocol = "hrana_http_v3"
+mode = "local_with_sync_server"
+local_path = "./data/crimson.db"
+sync_server_url = "http://127.0.0.1:8080"
+auth_token_env = "TURSO_SYNC_TOKEN"
+mvcc_enabled = true
+sync_interval_ms = 5000
 request_timeout_ms = 4000
 
 [pipeline]
@@ -501,10 +492,11 @@ start_minute = 1320
 end_minute = 360
 timezone_offset_minutes = 0
 """
-    let dotenv_src = "TURSO_AUTH_TOKEN=super-secret-db-token\nCRIMSON_INGEST_TOKEN=super-secret-ingest\n"
+    let dotenv_src = "TURSO_SYNC_TOKEN=super-secret-db-token\nCRIMSON_INGEST_TOKEN=super-secret-ingest\n"
     let cfg = parse_config_with_dotenv(toml_src, dotenv_src, "crimson.toml")?
     assert cfg.retention_days == .Some(30)
-    assert cfg.db.mode == .Remote
+    assert cfg.db.mode == .LocalWithSyncServer
+    assert cfg.db.mvcc_enabled
     assert cfg.db.has_token()
     assert cfg.pipeline.overflow == .DropOldest
     assert cfg.uptime_checks.len() == 1

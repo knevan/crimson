@@ -148,16 +148,14 @@ priv fn self_check_defaults() -> bool {
         pipeline: crimson.config.PipelineConfig.default()
         retention_days: .Some(14)
     }
-    let remote_cfg = crimson.db.turso.ConnectionConfig.remote("https://demo.turso.io", "TURSO_AUTH_TOKEN")
-    let replica_cfg = crimson.db.turso.ConnectionConfig.embedded_replica(
-        "./data/replica.db",
-        "https://demo.turso.io",
-        "TURSO_AUTH_TOKEN",
+    let sync_cfg = crimson.db.turso.ConnectionConfig.local_with_sync_server(
+        "./data/crimson.db",
+        "http://127.0.0.1:8080",
+        "TURSO_SYNC_TOKEN",
         5000,
     )
     let ok_local = (try local_cfg.validate()).is_ok()
-    let ok_remote = (try remote_cfg.validate()).is_ok()
-    let ok_replica = (try replica_cfg.validate()).is_ok()
+    let ok_sync = (try sync_cfg.validate()).is_ok()
     let ok_day = (try crimson.core.DayKey.from_ymd(2026, 12, 29)).is_ok()
     let ok_budget = match try crimson.core.ByteBudget.new(local_cfg.pipeline.memory_budget_bytes) {
         .Ok(b) => b.can_reserve(local_cfg.pipeline.max_body_bytes)
@@ -173,7 +171,7 @@ priv fn self_check_defaults() -> bool {
         dropped: 0
         queued: 0
     }.is_consistent()
-    ok_local && ok_remote && ok_replica && ok_day && ok_budget && ok_range && ok_counters
+    ok_local && ok_sync && ok_day && ok_budget && ok_range && ok_counters
 }
 
 pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } {

@@ -218,11 +218,11 @@ pub fn diff_configs(active: Config, candidate: Config) -> ReloadDiff fails { cri
     if active.db.local_path != candidate.db.local_path {
         restart_reasons.push("db.local_path changed")
     }
-    if active.db.remote_url != candidate.db.remote_url {
-        restart_reasons.push("db.remote_url changed")
+    if active.db.sync_server_url != candidate.db.sync_server_url {
+        restart_reasons.push("db.sync_server_url changed")
     }
-    if active.db.protocol != candidate.db.protocol {
-        restart_reasons.push("db.protocol changed")
+    if active.db.mvcc_enabled != candidate.db.mvcc_enabled {
+        restart_reasons.push("db.mvcc_enabled changed")
     }
     if active.pipeline != candidate.pipeline {
         restart_reasons.push("pipeline settings changed")

@@ -1,10 +1,12 @@
 namespace crimson.db.turso
 
-/// Safe configuration for the isolated native Turso / libSQL C ABI (`libsql.h`) driver.
-/// Supports local MVCC embedded mode, EmbeddedReplica CDC sync, and optional at-rest encryption.
+/// Safe configuration for the isolated native **TursoDB** (`tursodatabase/turso`)
+/// SQLite-compatible C API boundary.
+/// Supports local MVCC concurrent read/write, optional at-rest local encryption,
+/// and logical CDC sync (`push`/`pull`) against TursoDB's self-hosted `--sync-server`.
 pub struct NativeOptions {
     pub local_path: str
-    pub remote_url: str
+    pub sync_server_url: str
     pub auth_token: Option<std.Redacted<str>> = .None
     pub sync_interval_ms: u64
     pub encryption_key: Option<std.Redacted<str>> = .None
@@ -12,16 +14,16 @@ pub struct NativeOptions {
     pub busy_timeout_ms: u64
 }
 
-/// Link-time availability state of the native `libsql` C ABI backend.
+/// Link-time availability state of the native TursoDB C API runtime.
 @derive(Copy, Eq)
 pub enum NativeStatus {
-    /// Built in pure-Blood safe mode (no `libsql` C library linked).
+    /// Built in pure-Blood safe mode (no TursoDB C library linked yet).
     Unlinked
-    /// Native `libsql` runtime is linked and ready.
+    /// Native TursoDB engine is linked and ready.
     Ready
 }
 
-/// Safe handle wrapping the isolated native FFI boundary.
+/// Safe handle wrapping the isolated native TursoDB FFI boundary.
 /// Pure-Blood builds remain 100% free of `unsafe` blocks outside this module.
 pub struct NativeDriver {
     pub options: NativeOptions
@@ -32,7 +34,7 @@ pub struct NativeDriver {
 pub fn NativeOptions.local_mvcc(path: str) -> NativeOptions {
     NativeOptions {
         local_path: path.clone()
-        remote_url: ""
+        sync_server_url: ""
         auth_token: .None
         sync_interval_ms: 0
         encryption_key: .None
@@ -41,15 +43,15 @@ pub fn NativeOptions.local_mvcc(path: str) -> NativeOptions {
     }
 }
 
-pub fn NativeOptions.embedded_replica(
+pub fn NativeOptions.with_sync_server(
     local_path: str,
-    remote_url: str,
+    sync_server_url: str,
     move auth_token: std.Redacted<str>,
     sync_interval_ms: u64,
 ) -> NativeOptions {
     NativeOptions {
         local_path: local_path.clone()
-        remote_url: remote_url.clone()
+        sync_server_url: sync_server_url.clone()
         auth_token: .Some(auth_token)
         sync_interval_ms: sync_interval_ms
         encryption_key: .None
@@ -60,13 +62,13 @@ pub fn NativeOptions.embedded_replica(
 
 pub fn NativeOptions.validate(options: NativeOptions) fails { crimson.core.Error } {
     if options.local_path.trim().is_empty() {
-        fail crimson.core.Error.invalid_config("native Turso local_path must not be empty")
+        fail crimson.core.Error.invalid_config("TursoDB local_path must not be empty")
     }
     if options.busy_timeout_ms == 0 {
-        fail crimson.core.Error.invalid_config("native Turso busy_timeout_ms must be > 0")
+        fail crimson.core.Error.invalid_config("TursoDB busy_timeout_ms must be > 0")
     }
-    if !options.remote_url.is_empty() && options.sync_interval_ms == 0 {
-        fail crimson.core.Error.invalid_config("native embedded replica requires sync_interval_ms > 0")
+    if !options.sync_server_url.is_empty() && options.sync_interval_ms == 0 {
+        fail crimson.core.Error.invalid_config("TursoDB sync server mode requires sync_interval_ms > 0")
     }
 }
 
@@ -74,47 +76,48 @@ pub fn NativeOptions.has_encryption(options: NativeOptions) -> bool {
     options.encryption_key.is_some()
 }
 
-/// Returns `NativeStatus.Unlinked` when Crimson is compiled in pure-Blood mode without `libsql.h`.
+/// Returns `NativeStatus.Unlinked` when Crimson is compiled without the native TursoDB C library.
 pub fn native_backend_status() -> NativeStatus {
     .Unlinked
 }
 
-/// Validates options and prepares the native boundary handle.
-/// Returns a typed storage error when the native C ABI runtime is not linked.
+/// Validates options and prepares the native TursoDB boundary handle.
+/// Returns a typed storage error when the native TursoDB runtime is not linked.
 pub fn NativeDriver.open(move options: NativeOptions) -> NativeDriver fails { crimson.core.Error } {
     options.validate()?
     let status = native_backend_status()
     if status == .Unlinked {
         fail crimson.core.Error.storage(
-            "native libsql C ABI backend is not linked in this pure-Blood build; use Hrana HTTP/WS remote mode or link libsql"
+            "native TursoDB engine is not linked in this build; use MemoryStore for tests or link TursoDB C API"
         )
     }
     NativeDriver { options: options, status: status, connected: false }
 }
 
-/// Triggers an explicit CDC replica synchronization pass (`libsql_database_sync` seam).
-pub fn NativeDriver.sync_replica(d: NativeDriver) -> crimson.db.SyncResult fails { crimson.core.Error } {
+/// Triggers an explicit logical CDC `push`/`pull` sync pass against TursoDB's `--sync-server`.
+pub fn NativeDriver.sync_cdc(d: NativeDriver) -> crimson.db.SyncResult fails { crimson.core.Error } {
     if d.status == .Unlinked {
-        fail crimson.core.Error.storage("native libsql replica sync requires linked libsql C ABI")
+        fail crimson.core.Error.storage("TursoDB CDC sync requires linked native TursoDB engine")
     }
-    if d.options.remote_url.is_empty() {
-        fail crimson.core.Error.invalid_config("cannot sync replica without remote_url configured")
+    if d.options.sync_server_url.is_empty() {
+        fail crimson.core.Error.invalid_config("cannot run CDC sync without sync_server_url configured")
     }
     crimson.db.SyncResult { synced_frames: 0, remote_lag_ms: 0 }
 }
 
-test "NativeOptions validates MVCC and embedded replica settings cleanly" {
+test "NativeOptions validates local MVCC and self-hosted TursoDB sync server settings" {
     let local = NativeOptions.local_mvcc("./data/crimson.db")
     local.validate()?
+    assert local.mvcc_enabled
     assert !local.has_encryption()
 
-    let replica = NativeOptions.embedded_replica(
-        "./data/replica.db",
-        "libsql://demo.turso.io",
+    let synced = NativeOptions.with_sync_server(
+        "./data/crimson.db",
+        "http://127.0.0.1:8080",
         std.Redacted.new("secret-token"),
         5000,
     )
-    replica.validate()?
+    synced.validate()?
 
     assert (try NativeOptions.local_mvcc("").validate()).is_err()
     assert (try NativeDriver.open(move local)).is_err()

@@ -1,32 +1,25 @@
 namespace crimson.db.turso
 
-/// Deployment topology for Turso DB integration.
+/// Deployment topology for **TursoDB** (`tursodatabase/turso`, Rust SQLite rewrite).
+/// Strictly uses TursoDB's own embedded MVCC engine and optional self-hosted `--sync-server`
+/// (never Turso Cloud SaaS and never legacy `libsql`/`sqld`).
 @derive(Copy, Eq)
 pub enum Mode {
-    /// Local embedded Turso/libSQL database file with native MVCC.
+    /// Local embedded TursoDB file with native MVCC concurrent reads and writes.
     Local
-    /// Remote Turso Cloud or self-hosted `sqld` over Hrana HTTP/WebSocket.
-    Remote
-    /// Local embedded replica with asynchronous CDC sync to Turso Cloud.
-    EmbeddedReplica
+    /// Local-first TursoDB file synchronizing via logical CDC (`push`/`pull`)
+    /// with TursoDB's own self-hosted `--sync-server`.
+    LocalWithSyncServer
 }
 
-/// Wire transport protocol for remote Turso Hrana connections.
-@derive(Copy, Eq)
-pub enum WireProtocol {
-    HranaHttpV2
-    HranaHttpV3
-    HranaWebSocket
-}
-
-/// Connection configuration for Turso DB.
+/// Connection configuration for TursoDB.
 pub struct ConnectionConfig {
     pub mode: Mode
     pub local_path: str
-    pub remote_url: str
+    pub sync_server_url: str
     pub auth_token_env: str
     pub auth_token: Option<std.Redacted<str>> = .None
-    pub protocol: WireProtocol
+    pub mvcc_enabled: bool = true
     pub sync_interval_ms: u64
     pub request_timeout_ms: u64
 }
@@ -35,47 +28,34 @@ pub fn ConnectionConfig.local(path: str) -> ConnectionConfig {
     ConnectionConfig {
         mode: .Local
         local_path: path.clone()
-        remote_url: ""
+        sync_server_url: ""
         auth_token_env: ""
         auth_token: .None
-        protocol: .HranaHttpV3
+        mvcc_enabled: true
         sync_interval_ms: 0
         request_timeout_ms: 5000
     }
 }
 
-pub fn ConnectionConfig.remote(url: str, auth_token_env: str) -> ConnectionConfig {
-    ConnectionConfig {
-        mode: .Remote
-        local_path: ""
-        remote_url: url.clone()
-        auth_token_env: auth_token_env.clone()
-        auth_token: .None
-        protocol: .HranaHttpV3
-        sync_interval_ms: 0
-        request_timeout_ms: 5000
-    }
-}
-
-pub fn ConnectionConfig.embedded_replica(
+pub fn ConnectionConfig.local_with_sync_server(
     local_path: str,
-    remote_url: str,
+    sync_server_url: str,
     auth_token_env: str,
     sync_interval_ms: u64,
 ) -> ConnectionConfig {
     ConnectionConfig {
-        mode: .EmbeddedReplica
+        mode: .LocalWithSyncServer
         local_path: local_path.clone()
-        remote_url: remote_url.clone()
+        sync_server_url: sync_server_url.clone()
         auth_token_env: auth_token_env.clone()
         auth_token: .None
-        protocol: .HranaHttpV3
+        mvcc_enabled: true
         sync_interval_ms: sync_interval_ms
         request_timeout_ms: 5000
     }
 }
 
-/// Returns a redacted, credential-free representation safe for logs and diagnostics.
+/// Returns a redacted, credential-free URL safe for logs and diagnostics.
 pub fn ConnectionConfig.redacted_url(url: str) -> str {
     let scheme_end = url.find("://") catch { NotFound => return url.clone() }
     let authority_start = scheme_end + 3
@@ -88,38 +68,35 @@ pub fn ConnectionConfig.redacted_url(url: str) -> str {
     "${prefix}<redacted>@${host_and_path}"
 }
 
-pub fn ConnectionConfig.has_token(c: ConnectionConfig) -> bool {
-    c.auth_token.is_some()
+pub fn ConnectionConfig.has_token(config: ConnectionConfig) -> bool {
+    config.auth_token.is_some()
 }
 
-pub fn ConnectionConfig.validate(c: ConnectionConfig) fails { crimson.core.Error } {
-    if c.request_timeout_ms == 0 {
-        fail crimson.core.Error.invalid_config("Turso request_timeout_ms must be > 0")
+pub fn ConnectionConfig.validate(config: ConnectionConfig) fails { crimson.core.Error } {
+    if config.request_timeout_ms == 0 {
+        fail crimson.core.Error.invalid_config("TursoDB request_timeout_ms must be > 0")
     }
-    match c.mode {
-        .Local => {
-            if c.local_path.is_empty() {
-                fail crimson.core.Error.invalid_config("local Turso mode requires local_path")
+    if config.local_path.is_empty() {
+        fail crimson.core.Error.invalid_config("TursoDB mode requires local_path")
+    }
+    match config.mode {
+        .Local => {}
+        .LocalWithSyncServer => {
+            if config.sync_server_url.is_empty() {
+                fail crimson.core.Error.invalid_config("local_with_sync_server mode requires sync_server_url")
             }
-        }
-        .Remote => {
-            if c.remote_url.is_empty() {
-                fail crimson.core.Error.invalid_config("remote Turso mode requires remote_url")
-            }
-        }
-        .EmbeddedReplica => {
-            if c.local_path.is_empty() || c.remote_url.is_empty() {
-                fail crimson.core.Error.invalid_config("embedded replica requires both local_path and remote_url")
+            if config.sync_interval_ms == 0 {
+                fail crimson.core.Error.invalid_config("local_with_sync_server mode requires sync_interval_ms > 0")
             }
         }
     }
 }
 
-test "Turso ConnectionConfig validates each mode" {
+test "TursoDB ConnectionConfig validates Local and LocalWithSyncServer modes" {
     ConnectionConfig.local("./data/crimson.db").validate()?
-    ConnectionConfig.remote("https://demo.turso.io", "TURSO_AUTH_TOKEN").validate()?
-    ConnectionConfig.embedded_replica("./data/replica.db", "https://demo.turso.io", "TURSO_AUTH_TOKEN", 5000).validate()?
+    ConnectionConfig.local_with_sync_server("./data/crimson.db", "http://127.0.0.1:8080", "CRIMSON_SYNC_TOKEN", 5000).validate()?
 
-    let bad = try ConnectionConfig.remote("", "TURSO_AUTH_TOKEN").validate()
-    assert bad.is_err()
+    assert (try ConnectionConfig.local("").validate()).is_err()
+    assert (try ConnectionConfig.local_with_sync_server("./data/crimson.db", "", "", 5000).validate()).is_err()
+    assert (try ConnectionConfig.local_with_sync_server("./data/crimson.db", "http://127.0.0.1:8080", "", 0).validate()).is_err()
 }

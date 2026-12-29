@@ -144,16 +144,16 @@ pub struct RetentionSummary {
     pub kept_partitions: u64
 }
 
-/// Result of a CDC sync / checkpoint against remote Turso Cloud (EmbeddedReplica mode).
+/// Result of a logical CDC `push`/`pull` sync against TursoDB's self-hosted `--sync-server`.
 @derive(Copy, Eq)
 pub struct SyncResult {
     pub synced_frames: u64
     pub remote_lag_ms: u64
 }
 
-/// Abstract database service boundary enabling Turso Remote (Hrana HTTP/WS),
-/// Turso Native FFI (MVCC / EmbeddedReplica), and deterministic in-memory test
-/// backends behind one uniform effect.
+/// Abstract database service boundary enabling local TursoDB (native MVCC concurrent
+/// read/write + optional self-hosted `--sync-server` CDC sync) and deterministic
+/// in-memory test backends behind one uniform effect.
 pub service Store {
     fn write_batches(batches: [TelemetryBatch]) -> WriteOutcome fails { crimson.core.Error }
     fn query_batches(filter: QueryFilter) -> Vec<TelemetryBatch> fails { crimson.core.Error }
