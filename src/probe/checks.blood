@@ -1,0 +1,154 @@
+namespace crimson.probe
+
+/// Maximum HTTP redirects followed by an active HTTP/HTTPS probe within a shared deadline.
+pub const MAX_HTTP_REDIRECTS: u8 = 5
+
+/// Assertion rules evaluated against an active HTTP/HTTPS probe response.
+pub struct HttpProbeAssertion {
+    pub expected_status_min: u16
+    pub expected_status_max: u16
+    pub body_must_contain: Option<str>
+    pub required_header: Option<(str, str)>
+}
+
+pub fn HttpProbeAssertion.default_2xx() -> HttpProbeAssertion {
+    HttpProbeAssertion {
+        expected_status_min: 200
+        expected_status_max: 299
+        body_must_contain: .None
+        required_header: .None
+    }
+}
+
+/// Evaluates HTTP status, optional body substring, and optional header assertions.
+pub fn evaluate_http_probe(
+    status: u16,
+    body: str,
+    headers: [(str, str)],
+    assertion: HttpProbeAssertion,
+) -> Result<(), crimson.core.Error> {
+    if status < assertion.expected_status_min || status > assertion.expected_status_max {
+        return .Err(crimson.core.Error.invalid_input("HTTP probe status ${std.text.show(status)} outside expected range"))
+    }
+    if assertion.body_must_contain is .Some(needle) {
+        if !needle.is_empty() && !body.contains(needle) {
+            return .Err(crimson.core.Error.invalid_input("HTTP probe response body missing expected substring"))
+        }
+    }
+    if assertion.required_header is .Some(req) {
+        let found = false
+        for i in 0..headers.len() {
+            if std.text.eq_ignore_ascii_case(headers[i].0, req.0) && headers[i].1.contains(req.1) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return .Err(crimson.core.Error.invalid_input("HTTP probe missing required header '${req.0}'"))
+        }
+    }
+    .Ok(())
+}
+
+/// Validates redirect hop count and target resolved IP against `SsrfPolicy`.
+pub fn validate_redirect_hop(hops_so_far: u8, resolved_ip: str, policy: SsrfPolicy) fails { crimson.core.Error } {
+    if hops_so_far >= MAX_HTTP_REDIRECTS {
+        fail crimson.core.Error.capacity_exceeded("HTTP probe exceeded maximum of ${std.text.show(MAX_HTTP_REDIRECTS)} redirects")
+    }
+    validate_probe_ip(resolved_ip, policy)?
+}
+
+/// Validates DNS probe answers against an expected record value.
+pub fn evaluate_dns_probe(resolved_records: [str], expected: str) -> bool {
+    let want = expected.trim()
+    for i in 0..resolved_records.len() {
+        if resolved_records[i].trim() == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates TLS certificate remaining validity against `warn_days_left`.
+@derive(Copy, Eq)
+pub enum TlsCertStatus {
+    Valid { days_left: i64 }
+    ExpiringSoon { days_left: i64 }
+    Expired { days_overdue: i64 }
+}
+
+pub fn evaluate_tls_expiry(not_after_epoch_s: i64, now_epoch_s: i64, warn_days_left: i64) -> TlsCertStatus {
+    let diff_s = not_after_epoch_s - now_epoch_s
+    if diff_s <= 0 {
+        .Expired { days_overdue: (-diff_s) / 86400 }
+    } else {
+        let days = diff_s / 86400
+        if days <= warn_days_left {
+            .ExpiringSoon { days_left: days }
+        } else {
+            .Valid { days_left: days }
+        }
+    }
+}
+
+/// Passive cron heartbeat tracker enforcing monotonic `every_ms + grace_ms` deadlines.
+@derive(Copy, Eq)
+pub struct HeartbeatState {
+    pub every_ms: u64
+    pub grace_ms: u64
+    pub deadline_ms: u64
+    pub explicit_fail: bool
+}
+
+pub fn HeartbeatState.new(every_ms: u64, grace_ms: u64, now_ms: u64) -> HeartbeatState fails { crimson.core.Error } {
+    if every_ms == 0 {
+        fail crimson.core.Error.invalid_config("heartbeat every_ms must be > 0")
+    }
+    HeartbeatState {
+        every_ms: every_ms
+        grace_ms: grace_ms
+        deadline_ms: now_ms + every_ms + grace_ms
+        explicit_fail: false
+    }
+}
+
+/// Records `POST /heartbeat/<id>` and pushes deadline forward monotonically.
+pub fn HeartbeatState.ping(mut h: HeartbeatState, now_ms: u64) {
+    h.explicit_fail = false
+    h.deadline_ms = now_ms + h.every_ms + h.grace_ms
+}
+
+/// Records `POST /heartbeat/<id>/fail`.
+pub fn HeartbeatState.mark_failed(mut h: HeartbeatState) {
+    h.explicit_fail = true
+}
+
+pub fn HeartbeatState.is_healthy_at(h: HeartbeatState, now_ms: u64) -> bool {
+    !h.explicit_fail && now_ms <= h.deadline_ms
+}
+
+test "HTTP, DNS, TLS, and Heartbeat probe evaluators behave accurately" {
+    assert evaluate_http_probe(200, "status: ok", [("Content-Type", "text/plain")], HttpProbeAssertion {
+        expected_status_min: 200
+        expected_status_max: 299
+        body_must_contain: .Some("ok")
+        required_header: .Some(("content-type", "text/plain"))
+    }).is_ok()
+    assert evaluate_http_probe(503, "err", [], HttpProbeAssertion.default_2xx()).is_err()
+    assert (try validate_redirect_hop(5, "93.184.216.34", SsrfPolicy.strict())).is_err()
+
+    assert evaluate_dns_probe(["1.1.1.1", "8.8.8.8"], "8.8.8.8")
+    assert !evaluate_dns_probe(["1.1.1.1"], "9.9.9.9")
+
+    assert evaluate_tls_expiry(100 * 86400, 10 * 86400, 14) == .Valid { days_left: 90 }
+    assert evaluate_tls_expiry(20 * 86400, 10 * 86400, 14) == .ExpiringSoon { days_left: 10 }
+    assert evaluate_tls_expiry(5 * 86400, 10 * 86400, 14) == .Expired { days_overdue: 5 }
+
+    let hb = HeartbeatState.new(60_000, 10_000, 1000)?
+    assert hb.is_healthy_at(70_000)
+    assert !hb.is_healthy_at(72_000)
+    hb.ping(72_000)
+    assert hb.is_healthy_at(100_000)
+    hb.mark_failed()
+    assert !hb.is_healthy_at(100_000)
+}

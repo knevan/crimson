@@ -1,0 +1,82 @@
+namespace crimson.probe.host
+
+/// Host OS backend family for cross-platform telemetry collection.
+@derive(Copy, Eq)
+pub enum Platform {
+    Linux
+    Windows
+    MacOs
+}
+
+/// Canonical cross-platform host & container telemetry snapshot.
+@derive(Copy, Eq)
+pub struct HostMetricsSnapshot {
+    pub platform: Platform
+    pub cpu_usage_bps: u16
+    pub mem_total_bytes: u64
+    pub mem_available_bytes: u64
+    pub load_1m_x100: u64
+    pub disk_read_bytes: u64
+    pub disk_write_bytes: u64
+    pub net_rx_bytes: u64
+    pub net_tx_bytes: u64
+    pub cgroup_mem_limit_bytes: Option<u64>
+}
+
+/// Clean effect service abstracting OS-specific host metrics providers
+/// (Linux `/proc` + cgroups v2, Windows Win32/PDH, macOS sysctl/Mach).
+pub service HostMetricsProvider {
+    fn collect() -> HostMetricsSnapshot fails { crimson.core.Error }
+}
+
+priv fn parse_meminfo_kb_line(line: str) -> Option<u64> {
+    let colon = line.find(":") catch { NotFound => return .None }
+    let rest = line[(colon + 1)..line.len()].trim()
+    let sp = rest.find(" ") catch { NotFound => rest.len() }
+    let num_str = rest[0..sp].trim()
+    let kb = std.num.parse_u64(num_str) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(kb * 1024)
+}
+
+/// Parses Linux `/proc/meminfo` returning `(MemTotal_bytes, MemAvailable_bytes)`.
+pub fn parse_proc_meminfo(content: str) -> (u64, u64) {
+    let total: u64 = 0
+    let avail: u64 = 0
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("MemTotal:") {
+            if parse_meminfo_kb_line(line) is .Some(v) { total = v }
+        } else if line.starts_with("MemAvailable:") {
+            if parse_meminfo_kb_line(line) is .Some(v) { avail = v }
+        }
+    }
+    (total, avail)
+}
+
+/// Parses Linux `/proc/loadavg` returning the 1-minute load scaled by 100 (e.g., `1.25` -> `125`).
+pub fn parse_proc_loadavg_x100(content: str) -> u64 fails { crimson.core.Error } {
+    let trimmed = content.trim()
+    let sp = trimmed.find(" ") catch { NotFound => trimmed.len() }
+    let first = trimmed[0..sp].trim()
+    let val = std.num.parse_f64(first) catch {
+        std.Malformed { .. } => fail crimson.core.Error.invalid_input("malformed /proc/loadavg value")
+    }
+    if val < 0.0 {
+        return 0
+    }
+    (val * 100.0).to_u64()
+}
+
+test "parse_proc_meminfo and parse_proc_loadavg_x100 extract Linux counters cleanly" {
+    let meminfo = "MemTotal:       16384000 kB\nMemFree:         2000000 kB\nMemAvailable:    8192000 kB\n"
+    let mem = parse_proc_meminfo(meminfo)
+    assert mem.0 == 16384000 * 1024
+    assert mem.1 == 8192000 * 1024
+
+    let load = parse_proc_loadavg_x100("1.42 0.98 0.75 2/412 12345\n")?
+    assert load == 142
+}

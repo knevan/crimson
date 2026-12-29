@@ -1,0 +1,88 @@
+namespace crimson.probe
+
+/// Default cap on scraped Prometheus `/metrics` text payload bytes (4 MiB).
+pub const DEFAULT_SCRAPE_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+/// Single metric sample parsed from Prometheus text exposition format.
+pub struct ScrapedSample {
+    pub name: str
+    pub value: f64
+}
+
+/// Synthetic result emitted by each Prometheus target scrape attempt.
+pub struct ScrapeResult {
+    pub up: bool
+    pub scrape_duration_seconds: f64
+    pub samples: Vec<ScrapedSample>
+}
+
+/// Parses Prometheus text exposition lines (skipping comments/blank lines) with strict size cap.
+pub fn parse_prometheus_text(
+    body: str,
+    max_bytes: u64,
+    duration_ms: u64,
+) -> ScrapeResult fails { crimson.core.Error } {
+    if body.len() > max_bytes {
+        fail crimson.core.Error.capacity_exceeded("Prometheus scrape response exceeds max_bytes cap")
+    }
+    let lines = body.lines()
+    let samples: Vec<ScrapedSample> = []
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let sp = line.find(" ") catch { NotFound => continue }
+        let metric_part = line[0..sp].trim()
+        let rest = line[(sp + 1)..line.len()].trim()
+        let val_end = rest.find(" ") catch { NotFound => rest.len() }
+        let val_str = rest[0..val_end].trim()
+        let val = std.num.parse_f64(val_str) catch {
+            std.Malformed { .. } => continue
+        }
+        let name_end = metric_part.find("{") catch { NotFound => metric_part.len() }
+        let name = metric_part[0..name_end].clone()
+        if !name.is_empty() {
+            samples.push(ScrapedSample { name: name, value: val })
+        }
+    }
+
+    let dur_s = duration_ms.to_f64() / 1000.0
+    samples.push(ScrapedSample { name: "up", value: 1.0 })
+    samples.push(ScrapedSample { name: "scrape_duration_seconds", value: dur_s })
+    ScrapeResult {
+        up: true
+        scrape_duration_seconds: dur_s
+        samples: samples
+    }
+}
+
+/// Builds a failed scrape result emitting synthetic `up=0` and duration.
+pub fn failed_scrape_result(duration_ms: u64) -> ScrapeResult {
+    let dur_s = duration_ms.to_f64() / 1000.0
+    ScrapeResult {
+        up: false
+        scrape_duration_seconds: dur_s
+        samples: [
+            ScrapedSample { name: "up", value: 0.0 }
+            ScrapedSample { name: "scrape_duration_seconds", value: dur_s }
+        ]
+    }
+}
+
+test "parse_prometheus_text extracts samples and appends synthetic up/duration metrics" {
+    let body = "# HELP http_requests_total Total\n# TYPE http_requests_total counter\nhttp_requests_total{method=\"GET\"} 42 1700000000\nnode_load1 0.75\n"
+    let res = parse_prometheus_text(body, DEFAULT_SCRAPE_MAX_BYTES, 125)?
+    assert res.up
+    assert res.samples.len() == 4
+    assert res.samples[0].name == "http_requests_total"
+    assert res.samples[0].value == 42.0
+    assert res.samples[2].name == "up"
+    assert res.samples[2].value == 1.0
+
+    let fail_res = failed_scrape_result(500)
+    assert !fail_res.up
+    assert fail_res.samples[0].value == 0.0
+    assert (try parse_prometheus_text(body, 10, 5)).is_err()
+}

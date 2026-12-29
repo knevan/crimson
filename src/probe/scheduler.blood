@@ -1,0 +1,153 @@
+namespace crimson.probe
+
+/// Monotonic scheduling state for a single active probe target.
+/// Guarantees:
+/// - Never backfills missed ticks after clock jumps or slow probes.
+/// - At most one in-flight probe per check ID at any time.
+@derive(Copy, Eq)
+pub struct ProbeScheduleState {
+    pub interval_ms: u64
+    pub next_due_ms: u64
+    pub in_flight: bool
+    pub last_started_ms: Option<u64>
+}
+
+pub fn ProbeScheduleState.new(interval_ms: u64, start_ms: u64) -> ProbeScheduleState fails { crimson.core.Error } {
+    if interval_ms == 0 {
+        fail crimson.core.Error.invalid_config("probe interval_ms must be > 0")
+    }
+    ProbeScheduleState {
+        interval_ms: interval_ms
+        next_due_ms: start_ms
+        in_flight: false
+        last_started_ms: .None
+    }
+}
+
+/// Attempts to start a probe at monotonic `now_ms`. Returns `true` if admitted.
+pub fn ProbeScheduleState.try_start(mut s: ProbeScheduleState, now_ms: u64) -> bool {
+    if s.in_flight || now_ms < s.next_due_ms {
+        return false
+    }
+    s.in_flight = true
+    s.last_started_ms = .Some(now_ms)
+    true
+}
+
+/// Completes the in-flight probe and schedules the next run strictly in the future
+/// (`now_ms + interval_ms`), never backfilling missed ticks.
+pub fn ProbeScheduleState.complete(mut s: ProbeScheduleState, now_ms: u64) {
+    s.in_flight = false
+    s.next_due_ms = now_ms + s.interval_ms
+}
+
+/// Policy controlling which resolved remote IP ranges active probes may connect to (SSRF guard).
+@derive(Copy, Eq)
+pub struct SsrfPolicy {
+    pub allow_loopback: bool
+    pub allow_private: bool
+    pub allow_link_local: bool
+}
+
+pub fn SsrfPolicy.strict() -> SsrfPolicy {
+    SsrfPolicy {
+        allow_loopback: false
+        allow_private: false
+        allow_link_local: false
+    }
+}
+
+priv fn parse_ipv4_octets(ip: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = ip.trim().split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let vals: Vec<u8> = []
+    for i in 0..4 {
+        let n = std.num.parse_u64(parts[i]) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if n > 255 {
+            return .None
+        }
+        vals.push(n.to_u8())
+    }
+    .Some((vals[0], vals[1], vals[2], vals[3]))
+}
+
+/// Verifies a **resolved** IPv4 or IPv6 literal against `SsrfPolicy`.
+/// Must be called on every resolved address and on every HTTP redirect hop.
+pub fn validate_probe_ip(resolved_ip: str, policy: SsrfPolicy) fails { crimson.core.Error } {
+    let ip = resolved_ip.trim()
+    if ip.is_empty() {
+        fail crimson.core.Error.invalid_input("resolved probe IP address is empty")
+    }
+
+    if parse_ipv4_octets(ip) is .Some(oct) {
+        let a = oct.0
+        let b = oct.1
+        if a == 0 {
+            fail crimson.core.Error.unauthorized("SSRF guard blocked unspecified IPv4 address ${ip}")
+        }
+        if a == 127 && !policy.allow_loopback {
+            fail crimson.core.Error.unauthorized("SSRF guard blocked loopback IPv4 address ${ip}")
+        }
+        if a == 169 && b == 254 && !policy.allow_link_local {
+            fail crimson.core.Error.unauthorized("SSRF guard blocked link-local/metadata IPv4 address ${ip}")
+        }
+        let is_private = a == 10
+            || (a == 172 && b >= 16 && b <= 31)
+            || (a == 192 && b == 168)
+            || (a == 100 && b >= 64 && b <= 127)
+        if is_private && !policy.allow_private {
+            fail crimson.core.Error.unauthorized("SSRF guard blocked private IPv4 address ${ip}")
+        }
+        return
+    }
+
+    // IPv6 guards (loopback, unspecified, link-local fe80::/10, ULA fc00::/7).
+    let lower = std.text.ascii_lower_str(ip)
+    if lower == "::" || lower == "0:0:0:0:0:0:0:0" {
+        fail crimson.core.Error.unauthorized("SSRF guard blocked unspecified IPv6 address ${ip}")
+    }
+    if (lower == "::1" || lower == "0:0:0:0:0:0:0:1") && !policy.allow_loopback {
+        fail crimson.core.Error.unauthorized("SSRF guard blocked loopback IPv6 address ${ip}")
+    }
+    if lower.starts_with("fe8") || lower.starts_with("fe9") || lower.starts_with("fea") || lower.starts_with("feb") {
+        if !policy.allow_link_local {
+            fail crimson.core.Error.unauthorized("SSRF guard blocked link-local IPv6 address ${ip}")
+        }
+    }
+    if lower.starts_with("fc") || lower.starts_with("fd") {
+        if !policy.allow_private {
+            fail crimson.core.Error.unauthorized("SSRF guard blocked private ULA IPv6 address ${ip}")
+        }
+    }
+}
+
+test "ProbeScheduleState prevents overlap and never backfills missed ticks" {
+    let s = ProbeScheduleState.new(1000, 500)?
+    assert !s.try_start(400)
+    assert s.try_start(500)
+    assert !s.try_start(2000)
+    // Completes late at 4200 -> next due is 5200 (no backfill to 1500/2500/3500).
+    s.complete(4200)
+    assert s.next_due_ms == 5200
+    assert !s.try_start(5000)
+    assert s.try_start(5200)
+}
+
+test "SSRF guard blocks loopback, private, metadata, and IPv6 local addresses" {
+    let strict = SsrfPolicy.strict()
+    assert (try validate_probe_ip("127.0.0.1", strict)).is_err()
+    assert (try validate_probe_ip("10.0.0.5", strict)).is_err()
+    assert (try validate_probe_ip("172.16.4.1", strict)).is_err()
+    assert (try validate_probe_ip("192.168.1.1", strict)).is_err()
+    assert (try validate_probe_ip("169.254.169.254", strict)).is_err()
+    assert (try validate_probe_ip("::1", strict)).is_err()
+    assert (try validate_probe_ip("fe80::1", strict)).is_err()
+    assert (try validate_probe_ip("fd00::1", strict)).is_err()
+    validate_probe_ip("93.184.216.34", strict)?
+    validate_probe_ip("127.0.0.1", SsrfPolicy { allow_loopback: true, allow_private: false, allow_link_local: false })?
+}
