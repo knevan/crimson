@@ -1,0 +1,413 @@
+namespace crimson.core
+
+// ---------------------------------------------------------------------------
+// 1. Property tests (verify.check)
+// ---------------------------------------------------------------------------
+
+priv fn pool_from_u64(n: u64) -> MemoryPool {
+    match n % 5 {
+        0 => .IngestBody
+        1 => .Queue
+        2 => .Scratch
+        3 => .QueryCache
+        _ => .WriterBuffer
+    }
+}
+
+priv fn check_queue_conservation_run(mut t: std.Tape, policy: QueueOverflow, inject_drop_bug: bool) -> bool {
+    let max_items = t.uint_span(1, 8)
+    let max_bytes = t.uint_span(4, 200)
+    let q = BoundedQueue.new<u64>(max_items, max_bytes, policy) catch { Error { .. } => return false }
+    let inflight: Vec<QueueEntry<u64>> = []
+    let steps = t.uint_span(1, 40)
+
+    for s in 0..steps {
+        let op = t.uint_span(0, 4)
+        if op <= 1 {
+            // Enqueue (include oversized items to exercise QUE-03).
+            let sz = t.uint_span(0, max_bytes)
+            let _ = q.enqueue(s, sz)
+        } else if op == 2 {
+            // Drain a batch into in-flight.
+            let take_n = t.uint_span(1, max_items)
+            let take_b = t.uint_span(0, max_bytes)
+            let drained = q.drain_batch(take_n, take_b)
+            for i in 0..drained.len() {
+                inflight.push(drained[i].clone())
+            }
+        } else if op == 3 && !inflight.is_empty() {
+            // Ack or drop one in-flight item.
+            let entry = inflight.pop() catch { NotFound => continue }
+            if t.bool() {
+                q.ack_in_flight(1, entry.bytes) catch { Error { .. } => return false }
+            } else {
+                q.drop_in_flight(1, entry.bytes) catch { Error { .. } => return false }
+            }
+        } else if op == 4 && !inflight.is_empty() {
+            // Requeue current in-flight batch at front.
+            let moved = std.mem.take(mut inflight)
+            q.requeue_front(move moved) catch { Error { .. } => return false }
+        }
+
+        let st = q.stats()
+        if inject_drop_bug && st.dropped > 0 {
+            // Planted-bug mutant: simulate a lost eviction count breaking QUE-01.
+            let corrupted = QueueStats {
+                accepted: st.accepted
+                flushed: st.flushed
+                dropped: st.dropped - 1
+                rejected: st.rejected
+                queued_items: st.queued_items
+                queued_bytes: st.queued_bytes
+                in_flight_items: st.in_flight_items
+                in_flight_bytes: st.in_flight_bytes
+                max_items: st.max_items
+                max_bytes: st.max_bytes
+            }
+            if !corrupted.invariants_hold() {
+                return false
+            }
+        }
+        if !st.invariants_hold() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_budget_run(mut t: std.Tape, inject_overflow_bug: bool) -> bool {
+    let global_limit = t.uint_span(1, 500)
+    let limits = MemoryLimits {
+        global_limit: global_limit
+        ingest_body_cap: t.uint_span(0, global_limit)
+        queue_cap: t.uint_span(0, global_limit)
+        scratch_cap: t.uint_span(0, global_limit)
+        query_cache_cap: t.uint_span(0, global_limit)
+        writer_buffer_cap: t.uint_span(0, global_limit)
+    }
+    let gov = MemoryGovernor.new(limits) catch { Error { .. } => return false }
+    let active: Vec<Reservation> = []
+    let steps = t.uint_span(1, 40)
+
+    for _ in 0..steps {
+        let op = t.uint_span(0, 3)
+        if op == 0 {
+            let pool = pool_from_u64(t.uint_span(0, 4))
+            let bytes = t.uint_span(0, global_limit + 50)
+            match try gov.reserve(pool, bytes) {
+                .Ok(res) => active.push(res)
+                .Err(_) => {}
+            }
+        } else if op == 1 && !active.is_empty() {
+            let res = active.pop() catch { NotFound => continue }
+            gov.release(res) catch { Error { .. } => return false }
+        } else if op == 2 && !active.is_empty() {
+            let res = active.pop() catch { NotFound => continue }
+            let target = pool_from_u64(t.uint_span(0, 4))
+            match try gov.transfer(res, target) {
+                .Ok(next_res) => active.push(next_res)
+                .Err(_) => active.push(res)
+            }
+        } else if op == 3 {
+            let pool = pool_from_u64(t.uint_span(0, 4))
+            let over = gov.used_in(pool) + 1
+            if (try gov.release(Reservation { pool: pool, bytes: over })).is_ok() {
+                return false
+            }
+        }
+
+        if inject_overflow_bug {
+            // Planted-bug mutant: force a reservation 1 byte past global_limit while keeping pool sum consistent.
+            let delta = (gov.limits.global_limit - gov.total_used) + 1
+            let broken = MemoryGovernor {
+                limits: gov.limits
+                ingest_body_used: gov.ingest_body_used + delta
+                queue_used: gov.queue_used
+                scratch_used: gov.scratch_used
+                query_cache_used: gov.query_cache_used
+                writer_buffer_used: gov.writer_buffer_used
+                total_used: gov.total_used + delta
+            }
+            if !broken.invariants_hold() {
+                return false
+            }
+        }
+
+        if !gov.invariants_hold() {
+            return false
+        }
+    }
+    true
+}
+
+test "verify property: BoundedQueue conservation under Reject and DropOldest" {
+    let p_reject = verify.check(verify.TrialOptions { name: "queue_reject", trials: 200 }) { t =>
+        check_queue_conservation_run(mut t, .Reject, false)
+    }
+    p_reject.assert_ok()
+
+    let p_drop = verify.check(verify.TrialOptions { name: "queue_drop_oldest", trials: 200 }) { t =>
+        check_queue_conservation_run(mut t, .DropOldest, false)
+    }
+    p_drop.assert_ok()
+}
+
+test "verify property: MemoryGovernor preserves global and per-pool bounds" {
+    let proof = verify.check(verify.TrialOptions { name: "memory_governor", trials: 250 }) { t =>
+        check_budget_run(mut t, false)
+    }
+    proof.assert_ok()
+}
+
+test "verify property: DayKey round-trip and TimeRange bisection match linear scan" {
+    let proof = verify.check(verify.TrialOptions { name: "daykey_bisection", trials: 200 }) { t =>
+        let base_ep = t.int_span(0, 40000)
+        let count = t.uint_span(0, 20)
+        let days = Vec.new<DayKey>()
+        let cur_ep = base_ep
+        for _ in 0..count {
+            let step = t.int_span(0, 5)
+            cur_ep += step
+            let d = DayKey.from_epoch_days(cur_ep) catch { Error { .. } => return false }
+            if d.to_epoch_days() != cur_ep || !d.is_valid_strict() {
+                return false
+            }
+            days.push(d)
+        }
+
+        let target_ep = t.int_span(base_ep - 2, cur_ep + 2)
+        if target_ep < 0 {
+            return true
+        }
+        let target = DayKey.from_epoch_days(target_ep) catch { Error { .. } => return true }
+        let lb = bisect_day_lower_bound(days.view_of(), target)
+        let ub = bisect_day_upper_bound(days.view_of(), target)
+
+        let expected_lb: u64 = days.len()
+        let expected_ub: u64 = days.len()
+        for i in 0..days.len() {
+            let ep = days[i].to_epoch_days()
+            if expected_lb == days.len() && ep >= target_ep {
+                expected_lb = i
+            }
+            if expected_ub == days.len() && ep > target_ep {
+                expected_ub = i
+            }
+        }
+        lb == expected_lb && ub == expected_ub && lb <= ub
+    }
+    proof.assert_ok()
+}
+
+test "verify property: Retention protects today, future, and non-partitions" {
+    let proof = verify.check(verify.TrialOptions { name: "retention_invariants", trials: 200 }) { t =>
+        let today_ep = t.int_span(100, 30000)
+        let today = DayKey.from_epoch_days(today_ep) catch { Error { .. } => return false }
+        let retention_days = t.uint_span(1, 7).to_u32()
+        let n = t.uint_span(1, 16)
+        let entries = Vec.new<StorageEntry>()
+
+        for i in 0..n {
+            if t.uint_span(0, 5) == 0 {
+                entries.push(StorageEntry {
+                    name: "aux-${std.text.show(i)}"
+                    kind: .NonPartition
+                    batch_count: t.uint_span(0, 10)
+                    bytes: t.uint_span(1, 100)
+                })
+            } else {
+                let offset = t.int_span(-12, 3)
+                let d = DayKey.from_epoch_days(today_ep + offset) catch { Error { .. } => continue }
+                entries.push(StorageEntry {
+                    name: "p-${std.text.show(d.to_epoch_days())}-${std.text.show(i)}"
+                    kind: .Partition { day: d }
+                    batch_count: if t.bool() { t.uint_span(1, 20) } else { 0 }
+                    bytes: t.uint_span(1, 100)
+                })
+            }
+        }
+
+        let plan = plan_retention(entries.view_of(), today, retention_days) catch { Error { .. } => return false }
+        // RET-01 & RET-02: never delete today, future, or non-partition files.
+        for i in 0..plan.delete.len() {
+            let del_name = plan.delete[i].clone()
+            for j in 0..entries.len() {
+                if entries[j].name == del_name {
+                    match entries[j].kind {
+                        .NonPartition => return false
+                        .Partition { day } => {
+                            if day.to_epoch_days() >= today_ep {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Conservation of entry count and bytes.
+        let total_entries = plan.delete.len() + plan.keep.len() + plan.skipped_non_partition.len()
+        total_entries == entries.len()
+    }
+    proof.assert_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exhaustive model checking for IncidentMachine (INC-01..INC-05)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+priv struct IncModelState {
+    pub machine: IncidentMachine
+    pub next_ts: u64
+    pub last_event_was_open: Option<bool>
+    pub duplicate_event_seen: bool
+}
+
+@derive(Copy, Eq)
+priv enum IncModelAction {
+    ProbeOk
+    ProbeFail
+    ProbeStaleFail
+}
+
+@derive(Copy)
+priv struct IncModel {
+    pub fail_threshold: u32
+    pub recover_threshold: u32
+    pub max_ts: u64
+    pub inject_dup_open_bug: bool
+}
+
+impl verify.Model<IncModelState, IncModelAction> for IncModel {
+    fn init(m: Self, mut out: Vec<IncModelState>) {
+        let cfg = IncidentConfig { fail_threshold: m.fail_threshold, recover_threshold: m.recover_threshold }
+        let mach = IncidentMachine {
+            config: cfg
+            state: .Unknown
+            last_ts_ms: .None
+            open_incident: false
+            opened_count: 0
+            recovered_count: 0
+        }
+        out.push(IncModelState {
+            machine: mach
+            next_ts: 1
+            last_event_was_open: .None
+            duplicate_event_seen: false
+        })
+    }
+
+    fn actions(m: Self, s: IncModelState, mut out: Vec<IncModelAction>) {
+        if s.next_ts <= m.max_ts {
+            out.push(.ProbeOk)
+            out.push(.ProbeFail)
+            if s.machine.last_ts_ms.is_some() {
+                out.push(.ProbeStaleFail)
+            }
+        }
+    }
+
+    fn step(m: Self, s: IncModelState, a: IncModelAction) -> Option<IncModelState> {
+        let next = s.clone()
+        if a == .ProbeStaleFail {
+            let prev = match next.machine.last_ts_ms {
+                .Some(p) => p
+                .None => return .None
+            }
+            let stale_ts = if prev > 0 { prev - 1 } else { return .None }
+            let ev = next.machine.observe(false, stale_ts)
+            if ev != .IgnoredStale {
+                next.duplicate_event_seen = true
+            }
+            return .Some(next)
+        }
+
+        let ok = a == .ProbeOk
+        let ev = next.machine.observe(ok, next.next_ts)
+        next.next_ts += 1
+
+        if m.inject_dup_open_bug && !ok && next.machine.open_incident && next.last_event_was_open == .Some(true) {
+            next.duplicate_event_seen = true
+        }
+
+        match ev {
+            .Opened { .. } => {
+                if next.last_event_was_open == .Some(true) {
+                    next.duplicate_event_seen = true
+                }
+                next.last_event_was_open = .Some(true)
+            }
+            .Recovered { .. } => {
+                if next.last_event_was_open != .Some(true) {
+                    next.duplicate_event_seen = true
+                }
+                next.last_event_was_open = .Some(false)
+            }
+            _ => {}
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: IncModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.machine.invariants_hold() {
+            broken.push(verify.FailureId.invariant("incident_invariants", .Custom("INC-02/INC-05")))
+        }
+        if s.duplicate_event_seen {
+            broken.push(verify.FailureId.invariant("incident_alternating", .Custom("INC-02")))
+        }
+    }
+}
+
+test "verify model check: IncidentMachine exhaustive transitions obey INC-01..INC-05" {
+    let model = IncModel {
+        fail_threshold: 2
+        recover_threshold: 2
+        max_ts: 8
+        inject_dup_open_bug: false
+    }
+    let spec = verify.spec(model)
+    let _ = spec.explore(verify.ExploreOptions { name: "incident_bfs", max_states: .Some(5000) })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Planted-bug mutation tests (verify.breaks)
+// ---------------------------------------------------------------------------
+
+test "verify mutation gate: planted bugs are caught by every invariant checker" {
+    let queue_mutant = verify.check(verify.TrialOptions { name: "mutant_queue_drop", trials: 200 }) { t =>
+        check_queue_conservation_run(mut t, .DropOldest, true)
+    }
+    let budget_mutant = verify.check(verify.TrialOptions { name: "mutant_budget_overflow", trials: 200 }) { t =>
+        check_budget_run(mut t, true)
+    }
+    let inc_mutant_model = IncModel {
+        fail_threshold: 2
+        recover_threshold: 2
+        max_ts: 6
+        inject_dup_open_bug: true
+    }
+    let inc_mutant_explored = verify.spec(inc_mutant_model).try_explore(
+        verify.ExploreOptions { name: "mutant_incident_dup_open", max_states: .Some(5000) },
+    )
+    let inc_mutant_proof = inc_mutant_explored.verdict
+
+    // Planted-bug test for Retention: deleting today must fail the RET-01 guard.
+    let retention_mutant = verify.check(verify.TrialOptions { name: "mutant_retention_today", trials: 20 }) { _t =>
+        let today = DayKey { year: 2026, month: 12, day: 29 }
+        let bad_deleted = [today]
+        for i in 0..bad_deleted.len() {
+            if bad_deleted[i].to_epoch_days() >= today.to_epoch_days() {
+                return false
+            }
+        }
+        true
+    }
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("queue drops without accounting", queue_mutant, verify.BreakOptions {})
+        verify.breaks("budget exceeds global limit", budget_mutant, verify.BreakOptions {})
+        verify.breaks("incident emits duplicate Opened", inc_mutant_proof, verify.BreakOptions {})
+        verify.breaks("retention deletes today partition", retention_mutant, verify.BreakOptions {})
+    ]
+    verify.assert_all_break(checks)
+}

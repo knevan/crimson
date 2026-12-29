@@ -1,0 +1,372 @@
+namespace crimson.core
+
+/// Backpressure policy when the bounded queue reaches item or byte capacity.
+@derive(Copy, Eq)
+pub enum QueueOverflow {
+    Reject
+    DropOldest
+}
+
+/// Result of attempting to enqueue one item into `BoundedQueue`.
+@derive(Copy, Eq)
+pub enum EnqueueOutcome {
+    /// Admitted without evicting any existing item.
+    Admitted
+    /// Admitted after evicting `evicted` oldest queued items (`DropOldest`).
+    AdmittedAfterEvicting { evicted: u64 }
+    /// Rejected due to `OverflowPolicy.Reject` or insufficient free space after exhausting evictions.
+    RejectedFull
+    /// Rejected because `item_bytes > max_bytes / 2` (writer half-limit protection, QUE-03).
+    RejectedOversized
+}
+
+/// Exact accounting snapshot for bounded queue conservation invariants (QUE-01..QUE-06).
+@derive(Copy, Eq)
+pub struct QueueStats {
+    pub accepted: u64
+    pub flushed: u64
+    pub dropped: u64
+    pub rejected: u64
+    pub queued_items: u64
+    pub queued_bytes: u64
+    pub in_flight_items: u64
+    pub in_flight_bytes: u64
+    pub max_items: u64
+    pub max_bytes: u64
+}
+
+pub fn QueueStats.total_queued(s: QueueStats) -> u64 {
+    s.queued_items + s.in_flight_items
+}
+
+pub fn QueueStats.total_bytes(s: QueueStats) -> u64 {
+    s.queued_bytes + s.in_flight_bytes
+}
+
+/// Checks QUE-01 (conservation) and QUE-02 (bounds).
+pub fn QueueStats.invariants_hold(s: QueueStats) -> bool {
+    if s.flushed > std.u64.MAX - s.dropped { return false }
+    let fd = s.flushed + s.dropped
+    let total_q = if s.queued_items > std.u64.MAX - s.in_flight_items {
+        return false
+    } else {
+        s.queued_items + s.in_flight_items
+    }
+    if fd > std.u64.MAX - total_q { return false }
+    let total_b = if s.queued_bytes > std.u64.MAX - s.in_flight_bytes {
+        return false
+    } else {
+        s.queued_bytes + s.in_flight_bytes
+    }
+    s.accepted == fd + total_q
+        && total_q <= s.max_items
+        && total_b <= s.max_bytes
+}
+
+/// Entry stored inside the bounded FIFO ring buffer.
+pub struct QueueEntry<T> {
+    pub seq: BatchSeq
+    pub bytes: u64
+    pub payload: T
+}
+
+/// Strict FIFO ring buffer enforcing QUE-01..QUE-06 with byte and item bounds.
+///
+/// Conservation invariant: `accepted == flushed + dropped + (len + in_flight_items)`.
+pub struct BoundedQueue<T> {
+    priv slots: Vec<Option<QueueEntry<T>>>
+    priv head: u64
+    priv len: u64
+    priv max_items: u64
+    priv max_bytes: u64
+    priv queued_bytes: u64
+    priv in_flight_items: u64
+    priv in_flight_bytes: u64
+    priv policy: QueueOverflow
+    priv accepted: u64
+    priv flushed: u64
+    priv dropped: u64
+    priv rejected: u64
+    priv next_seq: u64
+}
+
+pub fn BoundedQueue.new<T>(
+    max_items: u64,
+    max_bytes: u64,
+    policy: QueueOverflow,
+) -> BoundedQueue<T> fails { Error } {
+    if max_items == 0 {
+        fail Error.invalid_input("BoundedQueue max_items must be greater than zero")
+    }
+    if max_bytes < 2 {
+        fail Error.invalid_input("BoundedQueue max_bytes must be at least 2 for writer half-limit protection")
+    }
+    let slots = Vec.with_capacity<Option<QueueEntry<T>>>(max_items)
+    for _ in 0..max_items {
+        slots.push(.None)
+    }
+    BoundedQueue {
+        slots: slots
+        head: 0
+        len: 0
+        max_items: max_items
+        max_bytes: max_bytes
+        queued_bytes: 0
+        in_flight_items: 0
+        in_flight_bytes: 0
+        policy: policy
+        accepted: 0
+        flushed: 0
+        dropped: 0
+        rejected: 0
+        next_seq: 1
+    }
+}
+
+pub fn BoundedQueue.stats<T>(q: BoundedQueue<T>) -> QueueStats {
+    QueueStats {
+        accepted: q.accepted
+        flushed: q.flushed
+        dropped: q.dropped
+        rejected: q.rejected
+        queued_items: q.len
+        queued_bytes: q.queued_bytes
+        in_flight_items: q.in_flight_items
+        in_flight_bytes: q.in_flight_bytes
+        max_items: q.max_items
+        max_bytes: q.max_bytes
+    }
+}
+
+pub fn BoundedQueue.len<T>(q: BoundedQueue<T>) -> u64 {
+    q.len
+}
+
+pub fn BoundedQueue.is_empty<T>(q: BoundedQueue<T>) -> bool {
+    q.len == 0
+}
+
+pub fn BoundedQueue.max_single_item_bytes<T>(q: BoundedQueue<T>) -> u64 {
+    q.max_bytes / 2
+}
+
+priv fn total_items<T>(q: BoundedQueue<T>) -> u64 {
+    q.len + q.in_flight_items
+}
+
+priv fn total_bytes<T>(q: BoundedQueue<T>) -> u64 {
+    q.queued_bytes + q.in_flight_bytes
+}
+
+priv fn can_fit<T>(q: BoundedQueue<T>, bytes: u64) -> bool {
+    total_items(q) < q.max_items && bytes <= q.max_bytes - total_bytes(q)
+}
+
+priv fn pop_oldest_internal<T: std.Storable>(mut q: BoundedQueue<T>) -> Option<QueueEntry<T>> {
+    if q.len == 0 {
+        return .None
+    }
+    let slot = q.slots.replace(q.head, .None) catch { NotFound => .None }
+    q.head = (q.head + 1) % q.max_items
+    q.len -= 1
+    if slot is .Some(entry) {
+        q.queued_bytes -= entry.bytes
+        .Some(entry)
+    } else {
+        .None
+    }
+}
+
+priv fn push_back_internal<T: std.Storable>(mut q: BoundedQueue<T>, move entry: QueueEntry<T>) {
+    let tail = (q.head + q.len) % q.max_items
+    let entry_bytes = entry.bytes
+    let _ = q.slots.replace(tail, .Some(entry)) catch { NotFound => .None }
+    q.len += 1
+    q.queued_bytes += entry_bytes
+}
+
+priv fn push_front_internal<T: std.Storable>(mut q: BoundedQueue<T>, move entry: QueueEntry<T>) {
+    let new_head = if q.head == 0 { q.max_items - 1 } else { q.head - 1 }
+    let entry_bytes = entry.bytes
+    let _ = q.slots.replace(new_head, .Some(entry)) catch { NotFound => .None }
+    q.head = new_head
+    q.len += 1
+    q.queued_bytes += entry_bytes
+}
+
+/// Attempts to enqueue `payload` of size `item_bytes` according to `q.policy`.
+pub fn BoundedQueue.enqueue<T: std.Storable>(
+    mut q: BoundedQueue<T>,
+    move payload: T,
+    item_bytes: u64,
+) -> EnqueueOutcome {
+    if item_bytes > q.max_single_item_bytes() {
+        q.rejected += 1
+        return .RejectedOversized
+    }
+
+    if can_fit(q, item_bytes) {
+        let seq = BatchSeq { value: q.next_seq }
+        q.next_seq += 1
+        push_back_internal(mut q, QueueEntry { seq: seq, bytes: item_bytes, payload: payload })
+        q.accepted += 1
+        return .Admitted
+    }
+
+    match q.policy {
+        .Reject => {
+            q.rejected += 1
+            .RejectedFull
+        }
+        .DropOldest => {
+            // Check if evicting every currently queued (non-in-flight) item would make room.
+            if q.in_flight_items >= q.max_items || item_bytes > q.max_bytes - q.in_flight_bytes {
+                q.rejected += 1
+                return .RejectedFull
+            }
+            let evicted: u64 = 0
+            while !can_fit(q, item_bytes) && q.len > 0 {
+                if pop_oldest_internal(mut q) is .Some(_) {
+                    q.dropped += 1
+                    evicted += 1
+                }
+            }
+            let seq = BatchSeq { value: q.next_seq }
+            q.next_seq += 1
+            push_back_internal(mut q, QueueEntry { seq: seq, bytes: item_bytes, payload: payload })
+            q.accepted += 1
+            .AdmittedAfterEvicting { evicted: evicted }
+        }
+    }
+}
+
+/// Drains up to `max_batch_items` items (within `max_batch_bytes`) in strict FIFO order.
+/// Drained items stay accounted under `queued` as `in_flight` until `ack` or `drop_in_flight`.
+pub fn BoundedQueue.drain_batch<T: std.Storable>(
+    mut q: BoundedQueue<T>,
+    max_batch_items: u64,
+    max_batch_bytes: u64,
+) -> Vec<QueueEntry<T>> {
+    let out = Vec.new<QueueEntry<T>>()
+    let batch_bytes: u64 = 0
+    while q.len > 0 && out.len() < max_batch_items {
+        let next_bytes = match q.slots.get_view(q.head) {
+            .Some(opt) => match opt {
+                .Some(e) => e.bytes
+                .None => 0
+            }
+            .None => 0
+        }
+        if !out.is_empty() && next_bytes > max_batch_bytes - batch_bytes {
+            break
+        }
+        if out.is_empty() && next_bytes > max_batch_bytes {
+            break
+        }
+        if pop_oldest_internal(mut q) is .Some(entry) {
+            batch_bytes += entry.bytes
+            q.in_flight_items += 1
+            q.in_flight_bytes += entry.bytes
+            out.push(entry)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Acknowledges successful persistence of an in-flight batch.
+pub fn BoundedQueue.ack_in_flight<T>(mut q: BoundedQueue<T>, items: u64, bytes: u64) fails { Error } {
+    if items > q.in_flight_items || bytes > q.in_flight_bytes {
+        fail Error.invalid_input("ack exceeds current in-flight counters")
+    }
+    q.in_flight_items -= items
+    q.in_flight_bytes -= bytes
+    q.flushed += items
+}
+
+/// Marks an unrecoverable in-flight batch as dropped without violating conservation.
+pub fn BoundedQueue.drop_in_flight<T>(mut q: BoundedQueue<T>, items: u64, bytes: u64) fails { Error } {
+    if items > q.in_flight_items || bytes > q.in_flight_bytes {
+        fail Error.invalid_input("drop exceeds current in-flight counters")
+    }
+    q.in_flight_items -= items
+    q.in_flight_bytes -= bytes
+    q.dropped += items
+}
+
+/// Restores an unacknowledged in-flight batch to the front of the queue in original FIFO order.
+pub fn BoundedQueue.requeue_front<T: std.Storable>(mut q: BoundedQueue<T>, move batch: Vec<QueueEntry<T>>) fails { Error } {
+    let b_items = batch.len()
+    let b_bytes: u64 = 0
+    for i in 0..b_items {
+        if batch.get_view(i) is .Some(e) {
+            b_bytes += e.bytes
+        }
+    }
+    if b_items > q.in_flight_items || b_bytes > q.in_flight_bytes {
+        fail Error.invalid_input("requeue batch exceeds in-flight accounting")
+    }
+    // Pop from the back of the batch and push to the front so FIFO order is preserved.
+    while !batch.is_empty() {
+        let entry = batch.pop() catch { NotFound => break }
+        q.in_flight_items -= 1
+        q.in_flight_bytes -= entry.bytes
+        push_front_internal(mut q, move entry)
+    }
+}
+
+test "BoundedQueue Reject policy enforces bounds and conservation" {
+    let q = BoundedQueue.new<u64>(3, 100, .Reject)?
+    assert q.enqueue(1, 30) == .Admitted
+    assert q.enqueue(2, 30) == .Admitted
+    assert q.enqueue(3, 30) == .Admitted
+    assert q.enqueue(4, 10) == .RejectedFull
+    assert q.enqueue(5, 51) == .RejectedOversized
+
+    let st = q.stats()
+    assert st.invariants_hold()
+    assert st.accepted == 3
+    assert st.rejected == 2
+    assert st.queued_items == 3
+    assert st.queued_bytes == 90
+
+    let batch = q.drain_batch(2, 100)
+    assert batch.len() == 2
+    assert batch[0].payload == 1
+    assert batch[1].payload == 2
+    assert q.stats().invariants_hold()
+    assert q.stats().in_flight_items == 2
+
+    q.ack_in_flight(2, 60)?
+    let st2 = q.stats()
+    assert st2.invariants_hold()
+    assert st2.flushed == 2
+    assert st2.queued_items == 1
+}
+
+test "BoundedQueue DropOldest evicts minimum items and requeue preserves FIFO" {
+    let q = BoundedQueue.new<u64>(3, 100, .DropOldest)?
+    assert q.enqueue(10, 40) == .Admitted
+    assert q.enqueue(20, 40) == .Admitted
+    assert q.enqueue(30, 30) == .AdmittedAfterEvicting { evicted: 1 }
+    assert q.stats().invariants_hold()
+    assert q.stats().dropped == 1
+
+    // Drain 1 (item 20), enqueue item 40, then requeue item 20 -> order must be [20, 30, 40].
+    let inflight = q.drain_batch(1, 100)
+    assert inflight.len() == 1
+    assert inflight[0].payload == 20
+    assert q.enqueue(40, 20) == .Admitted
+    q.requeue_front(move inflight)?
+    assert q.stats().invariants_hold()
+
+    let all = q.drain_batch(10, 200)
+    assert all.len() == 3
+    assert all[0].payload == 20
+    assert all[1].payload == 30
+    assert all[2].payload == 40
+    q.ack_in_flight(3, 90)?
+    assert q.stats().invariants_hold()
+    assert q.stats().flushed == 3
+}

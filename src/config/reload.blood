@@ -1,0 +1,327 @@
+namespace crimson.config
+
+/// Per-section diff identifying added, removed, and modified IDs for hot reload.
+pub struct SectionDiff {
+    pub added: Vec<str>
+    pub removed: Vec<str>
+    pub modified: Vec<str>
+}
+
+pub fn SectionDiff.is_empty(d: SectionDiff) -> bool {
+    d.added.is_empty() && d.removed.is_empty() && d.modified.is_empty()
+}
+
+/// Result of comparing an active configuration against a validated candidate configuration.
+pub struct ReloadDiff {
+    pub uptime_checks: SectionDiff
+    pub alert_rules: SectionDiff
+    pub scrape_targets: SectionDiff
+    pub quiet_hours: SectionDiff
+    pub requires_restart: bool
+    pub restart_reasons: Vec<str>
+}
+
+pub fn ReloadDiff.has_hot_changes(d: ReloadDiff) -> bool {
+    !d.uptime_checks.is_empty()
+        || !d.alert_rules.is_empty()
+        || !d.scrape_targets.is_empty()
+        || !d.quiet_hours.is_empty()
+}
+
+pub fn ReloadDiff.is_noop(d: ReloadDiff) -> bool {
+    !d.requires_restart && !d.has_hot_changes()
+}
+
+/// Outcome of an atomic hot-reload attempt (SEC-03).
+pub enum ReloadOutcome {
+    /// Candidate validated and applied atomically without restarting ingestion.
+    Applied { diff: ReloadDiff }
+    /// Candidate validated, but structural fields changed that require a process restart.
+    RestartRequired { diff: ReloadDiff }
+    /// Candidate failed validation; active configuration remains completely untouched.
+    Rejected { error: crimson.core.Error }
+}
+
+priv fn token_opt_eq(a: Option<std.Redacted<str>>, b: Option<std.Redacted<str>>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ra) => match b {
+            .None => false
+            .Some(rb) => std.Redacted.eq_str(ra, rb.expose().to_owned())
+        }
+    }
+}
+
+priv fn uptime_eq(a: UptimeCheckConfig, b: UptimeCheckConfig) -> bool {
+    a.id == b.id
+        && a.target == b.target
+        && a.interval_ms == b.interval_ms
+        && a.timeout_ms == b.timeout_ms
+        && a.fail_threshold == b.fail_threshold
+        && a.recover_threshold == b.recover_threshold
+        && token_opt_eq(a.auth_token, b.auth_token)
+}
+
+priv fn alert_eq(a: AlertRuleConfig, b: AlertRuleConfig) -> bool {
+    a.id == b.id
+        && a.service == b.service
+        && a.metric == b.metric
+        && a.threshold == b.threshold
+        && a.window_seconds == b.window_seconds
+        && a.enabled == b.enabled
+}
+
+priv fn scrape_eq(a: ScrapeTargetConfig, b: ScrapeTargetConfig) -> bool {
+    a.id == b.id
+        && a.url == b.url
+        && a.interval_ms == b.interval_ms
+        && a.timeout_ms == b.timeout_ms
+        && token_opt_eq(a.auth_token, b.auth_token)
+}
+
+priv fn diff_uptime(old_items: [UptimeCheckConfig], new_items: [UptimeCheckConfig]) -> SectionDiff {
+    let old_map = Map.new<str, UptimeCheckConfig>()
+    for i in 0..old_items.len() {
+        old_map.insert(old_items[i].id.clone(), old_items[i].clone())
+    }
+    let new_ids = Set.new<str>()
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let modified = Vec.new<str>()
+
+    for i in 0..new_items.len() {
+        let item = new_items[i].clone()
+        new_ids.insert(item.id.clone())
+        match old_map.get_view(item.id) {
+            .Some(prev) => {
+                if !uptime_eq(prev.to_owned(), item) {
+                    modified.push(item.id)
+                }
+            }
+            .None => {
+                added.push(item.id)
+            }
+        }
+    }
+    for i in 0..old_items.len() {
+        if !new_ids.contains(old_items[i].id) {
+            removed.push(old_items[i].id.clone())
+        }
+    }
+    SectionDiff { added: added, removed: removed, modified: modified }
+}
+
+priv fn diff_alerts(old_items: [AlertRuleConfig], new_items: [AlertRuleConfig]) -> SectionDiff {
+    let old_map = Map.new<str, AlertRuleConfig>()
+    for i in 0..old_items.len() {
+        old_map.insert(old_items[i].id.clone(), old_items[i].clone())
+    }
+    let new_ids = Set.new<str>()
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let modified = Vec.new<str>()
+
+    for i in 0..new_items.len() {
+        let item = new_items[i].clone()
+        new_ids.insert(item.id.clone())
+        match old_map.get_view(item.id) {
+            .Some(prev) => {
+                if !alert_eq(prev.to_owned(), item) {
+                    modified.push(item.id)
+                }
+            }
+            .None => {
+                added.push(item.id)
+            }
+        }
+    }
+    for i in 0..old_items.len() {
+        if !new_ids.contains(old_items[i].id) {
+            removed.push(old_items[i].id.clone())
+        }
+    }
+    SectionDiff { added: added, removed: removed, modified: modified }
+}
+
+priv fn diff_scrapes(old_items: [ScrapeTargetConfig], new_items: [ScrapeTargetConfig]) -> SectionDiff {
+    let old_map = Map.new<str, ScrapeTargetConfig>()
+    for i in 0..old_items.len() {
+        old_map.insert(old_items[i].id.clone(), old_items[i].clone())
+    }
+    let new_ids = Set.new<str>()
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let modified = Vec.new<str>()
+
+    for i in 0..new_items.len() {
+        let item = new_items[i].clone()
+        new_ids.insert(item.id.clone())
+        match old_map.get_view(item.id) {
+            .Some(prev) => {
+                if !scrape_eq(prev.to_owned(), item) {
+                    modified.push(item.id)
+                }
+            }
+            .None => {
+                added.push(item.id)
+            }
+        }
+    }
+    for i in 0..old_items.len() {
+        if !new_ids.contains(old_items[i].id) {
+            removed.push(old_items[i].id.clone())
+        }
+    }
+    SectionDiff { added: added, removed: removed, modified: modified }
+}
+
+priv fn diff_quiet_hours(old_items: [QuietHoursConfig], new_items: [QuietHoursConfig]) -> SectionDiff {
+    let old_map = Map.new<str, QuietHoursConfig>()
+    for i in 0..old_items.len() {
+        old_map.insert(old_items[i].id.clone(), old_items[i].clone())
+    }
+    let new_ids = Set.new<str>()
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let modified = Vec.new<str>()
+
+    for i in 0..new_items.len() {
+        let item = new_items[i].clone()
+        new_ids.insert(item.id.clone())
+        match old_map.get_view(item.id) {
+            .Some(prev) => {
+                if !(prev.to_owned() == item) {
+                    modified.push(item.id)
+                }
+            }
+            .None => {
+                added.push(item.id)
+            }
+        }
+    }
+    for i in 0..old_items.len() {
+        if !new_ids.contains(old_items[i].id) {
+            removed.push(old_items[i].id.clone())
+        }
+    }
+    SectionDiff { added: added, removed: removed, modified: modified }
+}
+
+/// Computes a secret-safe diff after fully validating `candidate` (SEC-02, SEC-03).
+pub fn diff_configs(active: Config, candidate: Config) -> ReloadDiff fails { crimson.core.Error } {
+    candidate.validate()?
+
+    let restart_reasons = Vec.new<str>()
+    if active.db.mode != candidate.db.mode {
+        restart_reasons.push("db.mode changed")
+    }
+    if active.db.local_path != candidate.db.local_path {
+        restart_reasons.push("db.local_path changed")
+    }
+    if active.db.remote_url != candidate.db.remote_url {
+        restart_reasons.push("db.remote_url changed")
+    }
+    if active.db.protocol != candidate.db.protocol {
+        restart_reasons.push("db.protocol changed")
+    }
+    if active.pipeline != candidate.pipeline {
+        restart_reasons.push("pipeline settings changed")
+    }
+    if active.retention_days != candidate.retention_days {
+        restart_reasons.push("retention_days changed")
+    }
+
+    ReloadDiff {
+        uptime_checks: diff_uptime(active.uptime_checks.view_of(), candidate.uptime_checks.view_of())
+        alert_rules: diff_alerts(active.alert_rules.view_of(), candidate.alert_rules.view_of())
+        scrape_targets: diff_scrapes(active.scrape_targets.view_of(), candidate.scrape_targets.view_of())
+        quiet_hours: diff_quiet_hours(active.quiet_hours.view_of(), candidate.quiet_hours.view_of())
+        requires_restart: !restart_reasons.is_empty()
+        restart_reasons: restart_reasons
+    }
+}
+
+/// Holder for the currently active configuration supporting atomic hot reloads.
+pub struct ActiveConfig {
+    pub current: Config
+    pub generation: u64
+}
+
+pub fn ActiveConfig.new(move initial: Config) -> ActiveConfig fails { crimson.core.Error } {
+    initial.validate()?
+    ActiveConfig { current: initial, generation: 1 }
+}
+
+/// Atomically applies `candidate` if valid and hot-reloadable; otherwise keeps `current` intact.
+pub fn ActiveConfig.try_reload(mut state: ActiveConfig, move candidate: Config) -> ReloadOutcome {
+    let diff = diff_configs(state.current, candidate) catch {
+        e => return .Rejected { error: e }
+    }
+    if diff.requires_restart {
+        return .RestartRequired { diff: diff }
+    }
+    state.current = candidate
+    state.generation += 1
+    .Applied { diff: diff }
+}
+
+test "ActiveConfig hot-reloads valid changes and rejects invalid candidates atomically" {
+    let base = Config.default_local("./data/crimson.db")
+    base.uptime_checks.push(UptimeCheckConfig {
+        id: "api"
+        target: "https://example.com"
+        interval_ms: 10000
+        timeout_ms: 2000
+        fail_threshold: 2
+        recover_threshold: 2
+    })
+    let active = ActiveConfig.new(move base)?
+    assert active.generation == 1
+
+    // Valid hot-reload: modify uptime check + add alert rule.
+    let next = Config.default_local("./data/crimson.db")
+    next.uptime_checks.push(UptimeCheckConfig {
+        id: "api"
+        target: "https://example.com/v2"
+        interval_ms: 10000
+        timeout_ms: 2000
+        fail_threshold: 2
+        recover_threshold: 2
+    })
+    next.alert_rules.push(AlertRuleConfig {
+        id: "r1"
+        service: "api"
+        metric: "error_rate"
+        threshold: 0.05
+        window_seconds: 60
+        enabled: true
+    })
+    match active.try_reload(move next) {
+        .Applied { diff } => {
+            assert !diff.requires_restart
+            assert diff.uptime_checks.modified.len() == 1
+            assert diff.alert_rules.added.len() == 1
+        }
+        _ => assert false
+    }
+    assert active.generation == 2
+
+    // Invalid candidate leaves active unchanged.
+    let bad = Config.default_local("")
+    match active.try_reload(move bad) {
+        .Rejected { .. } => {}
+        _ => assert false
+    }
+    assert active.generation == 2
+
+    // Structural change reports RestartRequired without swapping active.
+    let restart_cfg = Config.default_local("./data/other.db")
+    match active.try_reload(move restart_cfg) {
+        .RestartRequired { diff } => {
+            assert diff.requires_restart
+            assert diff.restart_reasons.len() >= 1
+        }
+        _ => assert false
+    }
+    assert active.generation == 2
+}

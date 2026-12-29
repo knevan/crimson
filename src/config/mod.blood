@@ -1,0 +1,202 @@
+namespace crimson.config
+
+/// Hot-reloadable uptime probe check configuration.
+pub struct UptimeCheckConfig {
+    pub id: str
+    pub target: str
+    pub interval_ms: u64
+    pub timeout_ms: u64
+    pub fail_threshold: u32
+    pub recover_threshold: u32
+    pub auth_token: Option<std.Redacted<str>> = .None
+}
+
+/// Hot-reloadable alert rule configuration.
+pub struct AlertRuleConfig {
+    pub id: str
+    pub service: str
+    pub metric: str
+    pub threshold: f64
+    pub window_seconds: u64
+    pub enabled: bool
+}
+
+/// Hot-reloadable Prometheus scrape target configuration.
+pub struct ScrapeTargetConfig {
+    pub id: str
+    pub url: str
+    pub interval_ms: u64
+    pub timeout_ms: u64
+    pub auth_token: Option<std.Redacted<str>> = .None
+}
+
+/// Hot-reloadable recurring quiet-hours window (`start_minute`..`end_minute` within 0..1440).
+/// Supports midnight wrap-around when `start_minute > end_minute` (ALR-02).
+@derive(Eq)
+pub struct QuietHoursConfig {
+    pub id: str
+    pub start_minute: u16
+    pub end_minute: u16
+    pub timezone_offset_minutes: i16
+}
+
+/// Top-level runtime configuration for a Crimson node.
+pub struct Config {
+    pub db: crimson.db.turso.ConnectionConfig
+    pub pipeline: PipelineConfig
+    pub retention_days: Option<u32>
+    pub ingest_token: Option<std.Redacted<str>> = .None
+    pub uptime_checks: Vec<UptimeCheckConfig> = []
+    pub alert_rules: Vec<AlertRuleConfig> = []
+    pub scrape_targets: Vec<ScrapeTargetConfig> = []
+    pub quiet_hours: Vec<QuietHoursConfig> = []
+}
+
+/// Bounded ingestion pipeline and backpressure settings.
+@derive(Copy, Eq)
+pub struct PipelineConfig {
+    pub max_body_bytes: u64
+    pub memory_budget_bytes: u64
+    pub max_connections: u32
+    pub batch_max_items: u32
+    pub overflow: crimson.pipeline.OverflowPolicy
+}
+
+pub fn PipelineConfig.default() -> PipelineConfig {
+    PipelineConfig {
+        max_body_bytes: 4 * 1024 * 1024
+        memory_budget_bytes: 32 * 1024 * 1024
+        max_connections: 256
+        batch_max_items: 64
+        overflow: .Reject
+    }
+}
+
+pub fn QuietHoursConfig.is_active_at(q: QuietHoursConfig, utc_minute_of_day: u16) -> bool {
+    let raw = utc_minute_of_day.to_i64() + q.timezone_offset_minutes.to_i64()
+    let local_min = ((raw % 1440) + 1440) % 1440
+    let s = q.start_minute.to_i64()
+    let e = q.end_minute.to_i64()
+    if s < e {
+        local_min >= s && local_min < e
+    } else if s > e {
+        local_min >= s || local_min < e
+    } else {
+        false
+    }
+}
+
+priv fn check_unique_id(mut seen: Set<str>, id: str, section: str) fails { crimson.core.Error } {
+    if id.trim().is_empty() {
+        fail crimson.core.Error.invalid_config("${section}: id must not be empty")
+    }
+    if seen.contains(id) {
+        fail crimson.core.Error.invalid_config("${section}: duplicate id '${id}'")
+    }
+    let _ = seen.insert(id.clone())
+}
+
+pub fn Config.validate(c: Config) fails { crimson.core.Error } {
+    if c.pipeline.max_body_bytes == 0 {
+        fail crimson.core.Error.invalid_config("pipeline.max_body_bytes must be > 0")
+    }
+    if c.pipeline.memory_budget_bytes < c.pipeline.max_body_bytes * 2 {
+        fail crimson.core.Error.invalid_config("pipeline.memory_budget_bytes must be at least 2x max_body_bytes")
+    }
+    if c.pipeline.max_connections == 0 || c.pipeline.batch_max_items == 0 {
+        fail crimson.core.Error.invalid_config("pipeline.max_connections and batch_max_items must be > 0")
+    }
+    if c.retention_days is .Some(days) {
+        if days == 0 {
+            fail crimson.core.Error.invalid_config("retention_days must be >= 1 when set")
+        }
+    }
+    c.db.validate()?
+
+    let check_ids = Set.new<str>()
+    for i in 0..c.uptime_checks.len() {
+        let u = c.uptime_checks[i].clone()
+        check_unique_id(mut check_ids, u.id, "uptime_checks")?
+        if u.target.trim().is_empty() {
+            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: target must not be empty")
+        }
+        if u.interval_ms == 0 || u.timeout_ms == 0 {
+            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: interval_ms and timeout_ms must be > 0")
+        }
+        if u.timeout_ms > u.interval_ms {
+            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: timeout_ms must be <= interval_ms")
+        }
+        if u.fail_threshold == 0 || u.recover_threshold == 0 {
+            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: fail_threshold and recover_threshold must be >= 1")
+        }
+    }
+
+    let rule_ids = Set.new<str>()
+    for i in 0..c.alert_rules.len() {
+        let r = c.alert_rules[i].clone()
+        check_unique_id(mut rule_ids, r.id, "alert_rules")?
+        if r.service.trim().is_empty() || r.metric.trim().is_empty() {
+            fail crimson.core.Error.invalid_config("alert_rules.${r.id}: service and metric must not be empty")
+        }
+        if r.window_seconds == 0 {
+            fail crimson.core.Error.invalid_config("alert_rules.${r.id}: window_seconds must be > 0")
+        }
+    }
+
+    let scrape_ids = Set.new<str>()
+    for i in 0..c.scrape_targets.len() {
+        let t = c.scrape_targets[i].clone()
+        check_unique_id(mut scrape_ids, t.id, "scrape_targets")?
+        if t.url.trim().is_empty() {
+            fail crimson.core.Error.invalid_config("scrape_targets.${t.id}: url must not be empty")
+        }
+        if t.interval_ms == 0 || t.timeout_ms == 0 {
+            fail crimson.core.Error.invalid_config("scrape_targets.${t.id}: interval_ms and timeout_ms must be > 0")
+        }
+        if t.timeout_ms > t.interval_ms {
+            fail crimson.core.Error.invalid_config("scrape_targets.${t.id}: timeout_ms must be <= interval_ms")
+        }
+    }
+
+    let qh_ids = Set.new<str>()
+    for i in 0..c.quiet_hours.len() {
+        let q = c.quiet_hours[i].clone()
+        check_unique_id(mut qh_ids, q.id, "quiet_hours")?
+        if q.start_minute >= 1440 || q.end_minute >= 1440 {
+            fail crimson.core.Error.invalid_config("quiet_hours.${q.id}: start_minute and end_minute must be in 0..1440")
+        }
+        if q.timezone_offset_minutes < -720 || q.timezone_offset_minutes > 840 {
+            fail crimson.core.Error.invalid_config("quiet_hours.${q.id}: timezone_offset_minutes must be in -720..=840")
+        }
+    }
+}
+
+pub fn Config.default_local(path: str) -> Config {
+    Config {
+        db: crimson.db.turso.ConnectionConfig.local(path)
+        pipeline: PipelineConfig.default()
+        retention_days: .Some(14)
+        ingest_token: .None
+        uptime_checks: []
+        alert_rules: []
+        scrape_targets: []
+        quiet_hours: []
+    }
+}
+
+test "default PipelineConfig validates with local Turso config" {
+    let cfg = Config.default_local("./data/crimson.db")
+    cfg.validate()?
+}
+
+test "QuietHoursConfig supports midnight wrap-around" {
+    let q = QuietHoursConfig {
+        id: "night"
+        start_minute: 22 * 60
+        end_minute: 6 * 60
+        timezone_offset_minutes: 0
+    }
+    assert q.is_active_at(23 * 60)
+    assert q.is_active_at(2 * 60)
+    assert !q.is_active_at(12 * 60)
+}

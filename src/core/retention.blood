@@ -1,0 +1,297 @@
+namespace crimson.core
+
+/// Leap-year check under the proleptic Gregorian calendar.
+pub fn is_leap_year(year: u16) -> bool {
+    let y = year.to_u64()
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+/// Exact number of calendar days in `(year, month)`.
+pub fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(year) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+/// Validates a `DayKey` strictly including leap-year day counts (STR-05).
+pub fn DayKey.is_valid_strict(d: DayKey) -> bool {
+    if d.year < 1970 || d.year > 9999 {
+        return false
+    }
+    if d.month < 1 || d.month > 12 {
+        return false
+    }
+    let max_d = days_in_month(d.year, d.month)
+    d.day >= 1 && d.day <= max_d
+}
+
+/// Parses and validates a strict Gregorian calendar `DayKey` (STR-05).
+pub fn DayKey.from_ymd_strict(year: u16, month: u8, day: u8) -> DayKey fails { Error } {
+    let key = DayKey { year: year, month: month, day: day }
+    if !key.is_valid_strict() {
+        fail Error.invalid_input("invalid strict UTC calendar day")
+    }
+    key
+}
+
+/// Converts a `DayKey` into days since `1970-01-01` (Howard Hinnant's civil-to-days algorithm).
+pub fn DayKey.to_epoch_days(d: DayKey) -> i64 {
+    let y_adj: i64 = d.year.to_i64() - (if d.month <= 2 { 1 } else { 0 })
+    let era: i64 = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400
+    let yoe: i64 = y_adj - era * 400
+    let m: i64 = d.month.to_i64()
+    let mp: i64 = if m > 2 { m - 3 } else { m + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + d.day.to_i64() - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Converts days since `1970-01-01` back into a `DayKey` (Howard Hinnant's days-to-civil algorithm).
+pub fn DayKey.from_epoch_days(z_in: i64) -> DayKey fails { Error } {
+    let z = z_in + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = y + (if m <= 2 { 1 } else { 0 })
+    if year < 1970 || year > 9999 {
+        fail Error.invalid_input("epoch day out of supported DayKey range (1970..=9999)")
+    }
+    DayKey {
+        year: year.to_u16()
+        month: m.to_u8()
+        day: d.to_u8()
+    }
+}
+
+/// Binary search over a sorted ascending slice of `DayKey` values.
+/// Returns the first index where `days[idx] >= target`, or `days.len()` if all are smaller.
+pub fn bisect_day_lower_bound(days: [DayKey], target: DayKey) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = days.len()
+    let target_ep = target.to_epoch_days()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if days[mid].to_epoch_days() < target_ep {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns the first index where `days[idx] > target`, or `days.len()` if none.
+pub fn bisect_day_upper_bound(days: [DayKey], target: DayKey) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = days.len()
+    let target_ep = target.to_epoch_days()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if days[mid].to_epoch_days() <= target_ep {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Storage entry classification evaluated by the retention planner.
+@derive(Copy, Eq)
+pub enum StorageEntryKind {
+    Partition { day: DayKey }
+    NonPartition
+}
+
+/// Single partition or file inspected by `plan_retention`.
+pub struct StorageEntry {
+    pub name: str
+    pub kind: StorageEntryKind
+    pub batch_count: u64
+    pub bytes: u64
+}
+
+/// Deterministic retention execution plan obeying RET-01..RET-05.
+pub struct RetentionPlan {
+    pub delete: Vec<str>
+    pub keep: Vec<str>
+    pub skipped_non_partition: Vec<str>
+    pub deleted_bytes: u64
+    pub kept_bytes: u64
+}
+
+priv struct RankedPartition {
+    pub name: str
+    pub day: DayKey
+    pub epoch_day: i64
+    pub batch_count: u64
+    pub bytes: u64
+}
+
+/// Computes a safe retention plan using data-bearing day counting (RET-01..RET-05).
+///
+/// Rules:
+/// - Non-partition entries are always skipped and never deleted.
+/// - Today and future partitions (`day >= today`) are always kept (clock-jump safe).
+/// - Among distinct UTC days with `batch_count > 0` and `day <= today`, the most recent
+///   `retention_days` days are kept; older data-bearing days are scheduled for deletion.
+/// - Empty past partitions (`batch_count == 0`, `day < today`) do NOT consume retention
+///   budget and are kept only if within or newer than the oldest kept data-bearing day.
+pub fn plan_retention(
+    entries: [StorageEntry],
+    today: DayKey,
+    retention_days: u32,
+) -> RetentionPlan fails { Error } {
+    if retention_days == 0 {
+        fail Error.invalid_input("retention_days must be >= 1")
+    }
+    if !today.is_valid_strict() {
+        fail Error.invalid_input("today DayKey is not a valid calendar date")
+    }
+
+    let today_ep = today.to_epoch_days()
+    let partitions = Vec.new<RankedPartition>()
+    let skipped = Vec.new<str>()
+
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        match e.kind {
+            .NonPartition => {
+                skipped.push(e.name)
+            }
+            .Partition { day } => {
+                if !day.is_valid_strict() {
+                    // Treat malformed partition keys as non-partition to avoid accidental deletion.
+                    skipped.push(e.name)
+                } else {
+                    partitions.push(RankedPartition {
+                        name: e.name
+                        day: day
+                        epoch_day: day.to_epoch_days()
+                        batch_count: e.batch_count
+                        bytes: e.bytes
+                    })
+                }
+            }
+        }
+    }
+
+    // Sort deterministically ascending by epoch_day, then name.
+    partitions.sort_by() { a, b =>
+        if a.epoch_day < b.epoch_day {
+            .Less
+        } else if a.epoch_day > b.epoch_day {
+            .Greater
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
+
+    // Walk newest-to-oldest counting distinct data-bearing days <= today.
+    let kept_data_days: u32 = 0
+    let last_counted_ep: Option<i64> = .None
+    let cutoff_ep: Option<i64> = .None
+    let idx: u64 = partitions.len()
+    while idx > 0 {
+        idx -= 1
+        let ep = partitions[idx].epoch_day
+        let has_data = partitions[idx].batch_count > 0
+        if ep <= today_ep && has_data {
+            let is_new_day = match last_counted_ep {
+                .Some(prev) => prev != ep
+                .None => true
+            }
+            if is_new_day {
+                if kept_data_days < retention_days {
+                    kept_data_days += 1
+                    last_counted_ep = .Some(ep)
+                    cutoff_ep = .Some(ep)
+                }
+            }
+        }
+    }
+
+    let delete = Vec.new<str>()
+    let keep = Vec.new<str>()
+    let deleted_bytes: u64 = 0
+    let kept_bytes: u64 = 0
+
+    for i in 0..partitions.len() {
+        let ep = partitions[i].epoch_day
+        let should_keep = if ep >= today_ep {
+            true
+        } else if kept_data_days < retention_days {
+            // Fewer than retention_days data-bearing days exist: keep everything.
+            true
+        } else {
+            match cutoff_ep {
+                .Some(cut) => ep >= cut
+                .None => true
+            }
+        }
+
+        if should_keep {
+            keep.push(partitions[i].name.clone())
+            kept_bytes += partitions[i].bytes
+        } else {
+            delete.push(partitions[i].name.clone())
+            deleted_bytes += partitions[i].bytes
+        }
+    }
+
+    RetentionPlan {
+        delete: delete
+        keep: keep
+        skipped_non_partition: skipped
+        deleted_bytes: deleted_bytes
+        kept_bytes: kept_bytes
+    }
+}
+
+test "DayKey strict validation and epoch round-trip" {
+    assert is_leap_year(2024)
+    assert !is_leap_year(2026)
+    assert is_leap_year(2000)
+    assert !is_leap_year(1900)
+
+    assert (try DayKey.from_ymd_strict(2024, 2, 29)).is_ok()
+    assert (try DayKey.from_ymd_strict(2026, 2, 29)).is_err()
+    assert (try DayKey.from_ymd_strict(2026, 4, 31)).is_err()
+
+    let epoch = DayKey.from_ymd_strict(1970, 1, 1)?
+    assert epoch.to_epoch_days() == 0
+    assert DayKey.from_epoch_days(0)? == epoch
+
+    let d = DayKey.from_ymd_strict(2026, 12, 29)?
+    assert DayKey.from_epoch_days(d.to_epoch_days())? == d
+}
+
+test "plan_retention counts data-bearing days and protects today, future, and non-partitions" {
+    let today = DayKey.from_ymd_strict(2026, 12, 29)?
+    let entries = [
+        StorageEntry { name: "meta.db", kind: .NonPartition, batch_count: 1, bytes: 50 }
+        StorageEntry { name: "p-2026-12-30", kind: .Partition { day: DayKey.from_ymd_strict(2026, 12, 30)? }, batch_count: 10, bytes: 100 }
+        StorageEntry { name: "p-2026-12-29", kind: .Partition { day: today }, batch_count: 5, bytes: 100 }
+        StorageEntry { name: "p-2026-12-28", kind: .Partition { day: DayKey.from_ymd_strict(2026, 12, 28)? }, batch_count: 0, bytes: 10 }
+        StorageEntry { name: "p-2026-12-27", kind: .Partition { day: DayKey.from_ymd_strict(2026, 12, 27)? }, batch_count: 3, bytes: 100 }
+        StorageEntry { name: "p-2026-12-26", kind: .Partition { day: DayKey.from_ymd_strict(2026, 12, 26)? }, batch_count: 2, bytes: 100 }
+    ]
+
+    // retention_days = 2 counts 12-29 and 12-27 (skipping empty 12-28),
+    // keeps future 12-30, keeps empty 12-28 (newer than cutoff 12-27), deletes 12-26.
+    let plan = plan_retention(entries, today, 2)?
+    assert plan.skipped_non_partition.len() == 1
+    assert plan.skipped_non_partition[0] == "meta.db"
+    assert plan.delete.len() == 1
+    assert plan.delete[0] == "p-2026-12-26"
+    assert plan.deleted_bytes == 100
+    assert plan.keep.len() == 4
+}

@@ -1,0 +1,16 @@
+namespace crimson.server
+
+/// Access role for HTTP JSON API, SSE streams, and Grafana endpoints.
+@derive(Copy, Eq)
+pub enum AuthRole {
+    ReadOnly
+    Operator
+    Admin
+}
+
+/// HTTP server bind settings for query and live-stream endpoints.
+pub struct BindConfig {
+    pub host: str
+    pub port: u16
+    pub require_auth: bool
+}

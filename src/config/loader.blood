@@ -1,0 +1,536 @@
+namespace crimson.config
+
+priv fn cfg_err(source: str, path: str, detail: str) -> crimson.core.Error {
+    crimson.core.Error.invalid_config("${source}: ${path}: ${detail}")
+}
+
+priv fn table_entries(move v: toml.Value, source: str, path: str) -> Vec<toml.Entry> fails { crimson.core.Error } {
+    match v {
+        .Table { entries } => entries
+        _ => fail cfg_err(source, path, "expected a TOML table")
+    }
+}
+
+priv fn as_str(move v: toml.Value, source: str, path: str) -> str fails { crimson.core.Error } {
+    match v {
+        .Str { v: s } => s
+        _ => fail cfg_err(source, path, "expected a string")
+    }
+}
+
+priv fn as_bool(v: toml.Value, source: str, path: str) -> bool fails { crimson.core.Error } {
+    match v {
+        .Bool { v: b } => b
+        _ => fail cfg_err(source, path, "expected a boolean")
+    }
+}
+
+priv fn as_u64(v: toml.Value, source: str, path: str) -> u64 fails { crimson.core.Error } {
+    match v {
+        .Int { v: n } => {
+            if n < 0 {
+                fail cfg_err(source, path, "expected a non-negative integer")
+            }
+            n.to_u64()
+        }
+        _ => fail cfg_err(source, path, "expected an integer")
+    }
+}
+
+priv fn as_u32(v: toml.Value, source: str, path: str) -> u32 fails { crimson.core.Error } {
+    let n = as_u64(v, source, path)?
+    if n > std.u32.MAX.to_u64() {
+        fail cfg_err(source, path, "integer out of u32 range")
+    }
+    n.to_u32()
+}
+
+priv fn as_u16(v: toml.Value, source: str, path: str) -> u16 fails { crimson.core.Error } {
+    let n = as_u64(v, source, path)?
+    if n > std.u16.MAX.to_u64() {
+        fail cfg_err(source, path, "integer out of u16 range")
+    }
+    n.to_u16()
+}
+
+priv fn as_i16(v: toml.Value, source: str, path: str) -> i16 fails { crimson.core.Error } {
+    match v {
+        .Int { v: n } => {
+            if n < -32768 || n > 32767 {
+                fail cfg_err(source, path, "integer out of i16 range")
+            }
+            n.to_i16()
+        }
+        _ => fail cfg_err(source, path, "expected an integer")
+    }
+}
+
+priv fn as_f64(v: toml.Value, source: str, path: str) -> f64 fails { crimson.core.Error } {
+    match v {
+        .Float { v: f } => f
+        .Int { v: n } => n.to_f64()
+        _ => fail cfg_err(source, path, "expected a number")
+    }
+}
+
+priv fn as_array(move v: toml.Value, source: str, path: str) -> Vec<toml.Value> fails { crimson.core.Error } {
+    match v {
+        .Array { items } => items
+        _ => fail cfg_err(source, path, "expected an array of tables")
+    }
+}
+
+priv fn resolve_secret(env_snap: config.Snapshot, key: str) -> Option<std.Redacted<str>> {
+    if key.is_empty() {
+        return .None
+    }
+    match env_snap.get_str(key) {
+        .Some(val) => {
+            let owned = val.to_owned()
+            if owned.is_empty() { .None } else { .Some(std.Redacted.new(owned)) }
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_db_table(
+    move v: toml.Value,
+    env_snap: config.Snapshot,
+    source: str,
+) -> crimson.db.turso.ConnectionConfig fails { crimson.core.Error } {
+    let entries = table_entries(move v, source, "db")?
+    let mode: crimson.db.turso.Mode = .Local
+    let local_path = "./data/crimson.db"
+    let remote_url = ""
+    let auth_token_env = ""
+    let protocol: crimson.db.turso.WireProtocol = .HranaHttpV3
+    let sync_interval_ms: u64 = 0
+    let request_timeout_ms: u64 = 5000
+
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        let val = entries[i].value.clone()
+        let path = "db.${k}"
+        if k == "mode" {
+            let raw = as_str(val, source, path)?
+            if raw == "local" {
+                mode = .Local
+            } else if raw == "remote" {
+                mode = .Remote
+            } else if raw == "embedded_replica" {
+                mode = .EmbeddedReplica
+            } else {
+                fail cfg_err(source, path, "expected 'local', 'remote', or 'embedded_replica'")
+            }
+        } else if k == "local_path" {
+            local_path = as_str(val, source, path)?
+        } else if k == "remote_url" {
+            remote_url = as_str(val, source, path)?
+        } else if k == "auth_token_env" {
+            auth_token_env = as_str(val, source, path)?
+        } else if k == "protocol" {
+            let raw = as_str(val, source, path)?
+            if raw == "hrana_http_v2" {
+                protocol = .HranaHttpV2
+            } else if raw == "hrana_http_v3" {
+                protocol = .HranaHttpV3
+            } else if raw == "hrana_ws" {
+                protocol = .HranaWebSocket
+            } else {
+                fail cfg_err(source, path, "expected 'hrana_http_v2', 'hrana_http_v3', or 'hrana_ws'")
+            }
+        } else if k == "sync_interval_ms" {
+            sync_interval_ms = as_u64(val, source, path)?
+        } else if k == "request_timeout_ms" {
+            request_timeout_ms = as_u64(val, source, path)?
+        } else {
+            fail cfg_err(source, path, "unknown configuration key")
+        }
+    }
+
+    crimson.db.turso.ConnectionConfig {
+        mode: mode
+        local_path: local_path
+        remote_url: remote_url
+        auth_token_env: auth_token_env.clone()
+        auth_token: resolve_secret(env_snap, auth_token_env)
+        protocol: protocol
+        sync_interval_ms: sync_interval_ms
+        request_timeout_ms: request_timeout_ms
+    }
+}
+
+priv fn parse_pipeline_table(move v: toml.Value, source: str) -> PipelineConfig fails { crimson.core.Error } {
+    let entries = table_entries(move v, source, "pipeline")?
+    let p = PipelineConfig.default()
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        let val = entries[i].value.clone()
+        let path = "pipeline.${k}"
+        if k == "max_body_bytes" {
+            p.max_body_bytes = as_u64(val, source, path)?
+        } else if k == "memory_budget_bytes" {
+            p.memory_budget_bytes = as_u64(val, source, path)?
+        } else if k == "max_connections" {
+            p.max_connections = as_u32(val, source, path)?
+        } else if k == "batch_max_items" {
+            p.batch_max_items = as_u32(val, source, path)?
+        } else if k == "overflow" {
+            let raw = as_str(val, source, path)?
+            if raw == "reject" {
+                p.overflow = .Reject
+            } else if raw == "drop_oldest" {
+                p.overflow = .DropOldest
+            } else {
+                fail cfg_err(source, path, "expected 'reject' or 'drop_oldest'")
+            }
+        } else {
+            fail cfg_err(source, path, "unknown configuration key")
+        }
+    }
+    p
+}
+
+priv fn parse_uptime_entry(
+    move v: toml.Value,
+    idx: u64,
+    env_snap: config.Snapshot,
+    source: str,
+) -> UptimeCheckConfig fails { crimson.core.Error } {
+    let base = "uptime_checks[${std.text.show(idx)}]"
+    let entries = table_entries(move v, source, base)?
+    let id = ""
+    let target = ""
+    let interval_ms: u64 = 30000
+    let timeout_ms: u64 = 5000
+    let fail_threshold: u32 = 3
+    let recover_threshold: u32 = 2
+    let token_env = ""
+
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        let val = entries[i].value.clone()
+        let path = "${base}.${k}"
+        if k == "id" {
+            id = as_str(val, source, path)?
+        } else if k == "target" {
+            target = as_str(val, source, path)?
+        } else if k == "interval_ms" {
+            interval_ms = as_u64(val, source, path)?
+        } else if k == "timeout_ms" {
+            timeout_ms = as_u64(val, source, path)?
+        } else if k == "fail_threshold" {
+            fail_threshold = as_u32(val, source, path)?
+        } else if k == "recover_threshold" {
+            recover_threshold = as_u32(val, source, path)?
+        } else if k == "auth_token_env" {
+            token_env = as_str(val, source, path)?
+        } else {
+            fail cfg_err(source, path, "unknown configuration key")
+        }
+    }
+
+    UptimeCheckConfig {
+        id: id
+        target: target
+        interval_ms: interval_ms
+        timeout_ms: timeout_ms
+        fail_threshold: fail_threshold
+        recover_threshold: recover_threshold
+        auth_token: resolve_secret(env_snap, token_env)
+    }
+}
+
+priv fn parse_alert_rule_entry(
+    move v: toml.Value,
+    idx: u64,
+    source: str,
+) -> AlertRuleConfig fails { crimson.core.Error } {
+    let base = "alert_rules[${std.text.show(idx)}]"
+    let entries = table_entries(move v, source, base)?
+    let id = ""
+    let service = ""
+    let metric = ""
+    let threshold: f64 = 0.0
+    let window_seconds: u64 = 300
+    let enabled = true
+
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        let val = entries[i].value.clone()
+        let path = "${base}.${k}"
+        if k == "id" {
+            id = as_str(val, source, path)?
+        } else if k == "service" {
+            service = as_str(val, source, path)?
+        } else if k == "metric" {
+            metric = as_str(val, source, path)?
+        } else if k == "threshold" {
+            threshold = as_f64(val, source, path)?
+        } else if k == "window_seconds" {
+            window_seconds = as_u64(val, source, path)?
+        } else if k == "enabled" {
+            enabled = as_bool(val, source, path)?
+        } else {
+            fail cfg_err(source, path, "unknown configuration key")
+        }
+    }
+
+    AlertRuleConfig {
+        id: id
+        service: service
+        metric: metric
+        threshold: threshold
+        window_seconds: window_seconds
+        enabled: enabled
+    }
+}
+
+priv fn parse_scrape_target_entry(
+    move v: toml.Value,
+    idx: u64,
+    env_snap: config.Snapshot,
+    source: str,
+) -> ScrapeTargetConfig fails { crimson.core.Error } {
+    let base = "scrape_targets[${std.text.show(idx)}]"
+    let entries = table_entries(move v, source, base)?
+    let id = ""
+    let url = ""
+    let interval_ms: u64 = 15000
+    let timeout_ms: u64 = 5000
+    let token_env = ""
+
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        let val = entries[i].value.clone()
+        let path = "${base}.${k}"
+        if k == "id" {
+            id = as_str(val, source, path)?
+        } else if k == "url" {
+            url = as_str(val, source, path)?
+        } else if k == "interval_ms" {
+            interval_ms = as_u64(val, source, path)?
+        } else if k == "timeout_ms" {
+            timeout_ms = as_u64(val, source, path)?
+        } else if k == "auth_token_env" {
+            token_env = as_str(val, source, path)?
+        } else {
+            fail cfg_err(source, path, "unknown configuration key")
+        }
+    }
+
+    ScrapeTargetConfig {
+        id: id
+        url: url
+        interval_ms: interval_ms
+        timeout_ms: timeout_ms
+        auth_token: resolve_secret(env_snap, token_env)
+    }
+}
+
+priv fn parse_quiet_hours_entry(
+    move v: toml.Value,
+    idx: u64,
+    source: str,
+) -> QuietHoursConfig fails { crimson.core.Error } {
+    let base = "quiet_hours[${std.text.show(idx)}]"
+    let entries = table_entries(move v, source, base)?
+    let id = ""
+    let start_minute: u16 = 0
+    let end_minute: u16 = 0
+    let tz_offset: i16 = 0
+
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        let val = entries[i].value.clone()
+        let path = "${base}.${k}"
+        if k == "id" {
+            id = as_str(val, source, path)?
+        } else if k == "start_minute" {
+            start_minute = as_u16(val, source, path)?
+        } else if k == "end_minute" {
+            end_minute = as_u16(val, source, path)?
+        } else if k == "timezone_offset_minutes" {
+            tz_offset = as_i16(val, source, path)?
+        } else {
+            fail cfg_err(source, path, "unknown configuration key")
+        }
+    }
+
+    QuietHoursConfig {
+        id: id
+        start_minute: start_minute
+        end_minute: end_minute
+        timezone_offset_minutes: tz_offset
+    }
+}
+
+/// Strictly parses TOML configuration and resolves secrets from a dotenv snapshot (SEC-01, SEC-02).
+/// Pure (zero I/O): suitable for deterministic unit tests and in-memory reloads.
+pub fn parse_config_with_dotenv(
+    toml_text: str,
+    dotenv_text: str,
+    source_name: str,
+) -> Config fails { crimson.core.Error } {
+    let env_snap = if dotenv_text.trim().is_empty() {
+        config.Snapshot.new()
+    } else {
+        config.parse_dotenv_config(dotenv_text, ".env") catch {
+            e => fail cfg_err(".env", "dotenv", std.text.show(e))
+        }
+    }
+    let root = toml.parse(toml_text) catch {
+        e => fail cfg_err(source_name, "toml", std.text.show(e))
+    }
+    let entries = table_entries(root, source_name, "root")?
+
+    let cfg = Config.default_local("./data/crimson.db")
+    let ingest_token_env = ""
+
+    for i in 0..entries.len() {
+        let k = entries[i].key.clone()
+        let val = entries[i].value.clone()
+        if k == "retention_days" {
+            cfg.retention_days = .Some(as_u32(val, source_name, "retention_days")?)
+        } else if k == "ingest_token_env" {
+            ingest_token_env = as_str(val, source_name, "ingest_token_env")?
+        } else if k == "db" {
+            cfg.db = parse_db_table(val, env_snap, source_name)?
+        } else if k == "pipeline" {
+            cfg.pipeline = parse_pipeline_table(val, source_name)?
+        } else if k == "uptime_checks" {
+            let items = as_array(val, source_name, "uptime_checks")?
+            let out = Vec.new<UptimeCheckConfig>()
+            for j in 0..items.len() {
+                out.push(parse_uptime_entry(items[j].clone(), j, env_snap, source_name)?)
+            }
+            cfg.uptime_checks = out
+        } else if k == "alert_rules" {
+            let items = as_array(val, source_name, "alert_rules")?
+            let out = Vec.new<AlertRuleConfig>()
+            for j in 0..items.len() {
+                out.push(parse_alert_rule_entry(items[j].clone(), j, source_name)?)
+            }
+            cfg.alert_rules = out
+        } else if k == "scrape_targets" {
+            let items = as_array(val, source_name, "scrape_targets")?
+            let out = Vec.new<ScrapeTargetConfig>()
+            for j in 0..items.len() {
+                out.push(parse_scrape_target_entry(items[j].clone(), j, env_snap, source_name)?)
+            }
+            cfg.scrape_targets = out
+        } else if k == "quiet_hours" {
+            let items = as_array(val, source_name, "quiet_hours")?
+            let out = Vec.new<QuietHoursConfig>()
+            for j in 0..items.len() {
+                out.push(parse_quiet_hours_entry(items[j].clone(), j, source_name)?)
+            }
+            cfg.quiet_hours = out
+        } else {
+            fail cfg_err(source_name, k, "unknown configuration key")
+        }
+    }
+
+    cfg.ingest_token = resolve_secret(env_snap, ingest_token_env)
+    cfg.validate()?
+    cfg
+}
+
+/// Loads TOML config and optional `.env` file from disk.
+pub fn load_config_files(toml_path: str, dotenv_path: str) -> Config needs { std.sys.Fs } fails { crimson.core.Error } {
+    let toml_text = std.sys.Fs.read_text(toml_path) catch {
+        std.sys.IoError { .. } => fail cfg_err(toml_path, "file", "failed to read configuration file")
+        std.Malformed { .. } => fail cfg_err(toml_path, "file", "configuration file is not valid UTF-8")
+    }
+    let exists = std.sys.Fs.exists(dotenv_path) catch {
+        std.sys.IoError { .. } => fail cfg_err(dotenv_path, "file", "failed to stat dotenv file")
+    }
+    let dotenv_text = if dotenv_path.is_empty() || !exists {
+        ""
+    } else {
+        std.sys.Fs.read_text(dotenv_path) catch {
+            std.sys.IoError { .. } => fail cfg_err(dotenv_path, "file", "failed to read dotenv file")
+            std.Malformed { .. } => fail cfg_err(dotenv_path, "file", "dotenv file is not valid UTF-8")
+        }
+    }
+    parse_config_with_dotenv(toml_text, dotenv_text, toml_path)?
+}
+
+test "parse_config_with_dotenv loads full config and redacts secrets" {
+    let toml_src = """
+retention_days = 30
+ingest_token_env = "CRIMSON_INGEST_TOKEN"
+
+[db]
+mode = "remote"
+remote_url = "https://demo.turso.io"
+auth_token_env = "TURSO_AUTH_TOKEN"
+protocol = "hrana_http_v3"
+request_timeout_ms = 4000
+
+[pipeline]
+max_body_bytes = 1048576
+memory_budget_bytes = 8388608
+overflow = "drop_oldest"
+
+[[uptime_checks]]
+id = "api-health"
+target = "https://example.com/health"
+interval_ms = 10000
+timeout_ms = 2000
+fail_threshold = 2
+recover_threshold = 2
+
+[[alert_rules]]
+id = "high-errors"
+service = "api"
+metric = "error_rate"
+threshold = 0.05
+window_seconds = 300
+enabled = true
+
+[[scrape_targets]]
+id = "node-1"
+url = "http://127.0.0.1:9100/metrics"
+interval_ms = 15000
+timeout_ms = 3000
+
+[[quiet_hours]]
+id = "overnight"
+start_minute = 1320
+end_minute = 360
+timezone_offset_minutes = 0
+"""
+    let dotenv_src = "TURSO_AUTH_TOKEN=super-secret-db-token\nCRIMSON_INGEST_TOKEN=super-secret-ingest\n"
+    let cfg = parse_config_with_dotenv(toml_src, dotenv_src, "crimson.toml")?
+    assert cfg.retention_days == .Some(30)
+    assert cfg.db.mode == .Remote
+    assert cfg.db.has_token()
+    assert cfg.pipeline.overflow == .DropOldest
+    assert cfg.uptime_checks.len() == 1
+    assert cfg.alert_rules.len() == 1
+    assert cfg.scrape_targets.len() == 1
+    assert cfg.quiet_hours.len() == 1
+
+    // Ensure secret never renders in Show output (SEC-02).
+    if cfg.ingest_token is .Some(tok) {
+        let shown = std.text.show(tok)
+        assert !shown.contains("super-secret-ingest")
+    }
+    if cfg.db.auth_token is .Some(dtok) {
+        let shown = std.text.show(dtok)
+        assert !shown.contains("super-secret-db-token")
+    }
+}
+
+test "parse_config_with_dotenv rejects unknown keys with actionable path" {
+    let bad_toml = """
+[pipeline]
+max_bdy_bytes = 1024
+"""
+    let res = try parse_config_with_dotenv(bad_toml, "", "crimson.toml")
+    assert res.is_err()
+    if res is .Err(e) {
+        assert e.message.contains("pipeline.max_bdy_bytes")
+    }
+}

@@ -1,0 +1,228 @@
+namespace crimson.core
+
+/// Fixed 16-byte (128-bit) OpenTelemetry trace identifier.
+/// Stored as two big-endian 64-bit halves for zero-allocation Copy semantics.
+@derive(Copy, Eq, Ord)
+pub struct TraceId {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Fixed 8-byte (64-bit) OpenTelemetry span identifier.
+@derive(Copy, Eq, Ord)
+pub struct SpanId {
+    pub raw: u64
+}
+
+/// Process-scoped monotonic batch sequence number for idempotent storage writes.
+@derive(Copy, Eq, Ord)
+pub struct BatchSeq {
+    pub value: u64
+}
+
+/// Canonical validated service name key.
+@derive(Eq, Ord)
+pub struct ServiceKey {
+    pub value: str
+}
+
+/// Canonical validated deployment environment key.
+@derive(Eq, Ord)
+pub struct EnvKey {
+    pub value: str
+}
+
+/// Canonical validated service version / release key.
+@derive(Eq, Ord)
+pub struct VersionKey {
+    pub value: str
+}
+
+pub const SERVICE_KEY_MAX_LEN: u64 = 128
+pub const ENV_KEY_MAX_LEN: u64 = 64
+pub const VERSION_KEY_MAX_LEN: u64 = 128
+
+pub fn TraceId.zero() -> TraceId {
+    TraceId { hi: 0, lo: 0 }
+}
+
+pub fn TraceId.is_zero(id: TraceId) -> bool {
+    id.hi == 0 && id.lo == 0
+}
+
+pub fn TraceId.is_valid(id: TraceId) -> bool {
+    !id.is_zero()
+}
+
+pub fn TraceId.from_bytes(bytes: [u8]) -> TraceId fails { Error } {
+    if bytes.len() != 16 {
+        fail Error.invalid_input("TraceId must be exactly 16 bytes")
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | bytes[i].to_u64()
+        lo = (lo << 8) | bytes[i + 8].to_u64()
+    }
+    TraceId { hi: hi, lo: lo }
+}
+
+pub fn TraceId.to_bytes(id: TraceId) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_be(id.hi)
+    out.push_u64_be(id.lo)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn TraceId.from_hex(s: str) -> TraceId fails { Error } {
+    if s.len() != 32 {
+        fail Error.invalid_input("TraceId hex string must be exactly 32 characters")
+    }
+    let bytes = std.enc.hex_decode_vec(s) catch {
+        std.Malformed { .. } => fail Error.invalid_input("invalid hex character in TraceId")
+    }
+    TraceId.from_bytes(bytes.view_of())?
+}
+
+pub fn TraceId.to_hex(id: TraceId) -> str {
+    std.enc.hex_str(id.to_bytes().view_of())
+}
+
+pub fn SpanId.zero() -> SpanId {
+    SpanId { raw: 0 }
+}
+
+pub fn SpanId.is_zero(id: SpanId) -> bool {
+    id.raw == 0
+}
+
+pub fn SpanId.is_valid(id: SpanId) -> bool {
+    id.raw != 0
+}
+
+pub fn SpanId.from_bytes(bytes: [u8]) -> SpanId fails { Error } {
+    if bytes.len() != 8 {
+        fail Error.invalid_input("SpanId must be exactly 8 bytes")
+    }
+    let raw: u64 = 0
+    for i in 0..8 {
+        raw = (raw << 8) | bytes[i].to_u64()
+    }
+    SpanId { raw: raw }
+}
+
+pub fn SpanId.to_bytes(id: SpanId) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_be(id.raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn SpanId.from_hex(s: str) -> SpanId fails { Error } {
+    if s.len() != 16 {
+        fail Error.invalid_input("SpanId hex string must be exactly 16 characters")
+    }
+    let bytes = std.enc.hex_decode_vec(s) catch {
+        std.Malformed { .. } => fail Error.invalid_input("invalid hex character in SpanId")
+    }
+    SpanId.from_bytes(bytes.view_of())?
+}
+
+pub fn SpanId.to_hex(id: SpanId) -> str {
+    std.enc.hex_str(id.to_bytes().view_of())
+}
+
+pub fn BatchSeq.first() -> BatchSeq {
+    BatchSeq { value: 1 }
+}
+
+pub fn BatchSeq.next(s: BatchSeq) -> BatchSeq fails { Error } {
+    if s.value == std.u64.MAX {
+        fail Error.capacity_exceeded("BatchSeq exhausted u64::MAX")
+    }
+    BatchSeq { value: s.value + 1 }
+}
+
+priv fn validate_key(raw: str, max_len: u64, label: str) -> str fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail Error.invalid_input("${label} must not be empty")
+    }
+    if trimmed.len() > max_len {
+        fail Error.invalid_input("${label} exceeds maximum length of ${std.text.show(max_len)} bytes")
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail Error.invalid_input("${label} must not contain ASCII control characters")
+        }
+    }
+    trimmed
+}
+
+pub fn ServiceKey.parse(raw: str) -> ServiceKey fails { Error } {
+    ServiceKey { value: validate_key(raw, SERVICE_KEY_MAX_LEN, "ServiceKey")? }
+}
+
+pub fn EnvKey.parse(raw: str) -> EnvKey fails { Error } {
+    EnvKey { value: validate_key(raw, ENV_KEY_MAX_LEN, "EnvKey")? }
+}
+
+pub fn VersionKey.parse(raw: str) -> VersionKey fails { Error } {
+    VersionKey { value: validate_key(raw, VERSION_KEY_MAX_LEN, "VersionKey")? }
+}
+
+test "TraceId and SpanId hex and byte round-trip" {
+    let tid = TraceId.from_hex("0123456789abcdef0011223344556677")?
+    assert tid.is_valid()
+    assert tid.to_hex() == "0123456789abcdef0011223344556677"
+    let tbytes = tid.to_bytes()
+    assert tbytes.len() == 16
+    assert TraceId.from_bytes(tbytes.view_of())? == tid
+
+    let tid_upper = TraceId.from_hex("0123456789ABCDEF0011223344556677")?
+    assert tid_upper == tid
+    assert TraceId.zero().is_zero()
+    assert !TraceId.zero().is_valid()
+
+    let sid = SpanId.from_hex("deadbeefcafebabe")?
+    assert sid.is_valid()
+    assert sid.to_hex() == "deadbeefcafebabe"
+    let sbytes = sid.to_bytes()
+    assert sbytes.len() == 8
+    assert SpanId.from_bytes(sbytes.view_of())? == sid
+    assert SpanId.zero().is_zero()
+
+    assert (try TraceId.from_hex("abcd")).is_err()
+    assert (try TraceId.from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")).is_err()
+    assert (try SpanId.from_hex("1234")).is_err()
+}
+
+test "BatchSeq increments monotonically and guards overflow" {
+    let s1 = BatchSeq.first()
+    let s2 = s1.next()?
+    assert s1.value == 1
+    assert s2.value == 2
+    assert s1 < s2
+    assert (try BatchSeq { value: std.u64.MAX }.next()).is_err()
+}
+
+test "ServiceKey EnvKey VersionKey validate strictly" {
+    let svc = ServiceKey.parse("  api-gateway  ")?
+    assert svc.value == "api-gateway"
+    let env = EnvKey.parse("prod")?
+    assert env.value == "prod"
+    let ver = VersionKey.parse("v1.2.3+abc")?
+    assert ver.value == "v1.2.3+abc"
+
+    assert (try ServiceKey.parse("   ")).is_err()
+    assert (try EnvKey.parse("prod\nline")).is_err()
+    assert (try VersionKey.parse("bad\x00ver")).is_err()
+
+    let too_long = std.bytes.Bytes.new()
+    let byte_a: u8 = 'a'
+    for _ in 0..129 {
+        too_long.push_byte(byte_a)
+    }
+    let long_str = too_long.to_str()?
+    assert (try ServiceKey.parse(long_str)).is_err()
+}

@@ -1,0 +1,38 @@
+namespace crimson.pipeline
+
+/// Backpressure policy when the bounded pipeline queue reaches capacity.
+@derive(Copy, Eq)
+pub enum OverflowPolicy {
+    /// Reject new batches with 429 / UNAVAILABLE so exporters retry.
+    Reject
+    /// Evict the oldest queued batch to admit the newest one.
+    DropOldest
+}
+
+/// Wire protocol accepted by the pipeline receivers.
+@derive(Copy, Eq)
+pub enum Protocol {
+    OtlpHttpProtobuf
+    OtlpHttpJson
+    OtlpGrpc
+    PrometheusRemoteWrite
+    LokiPush
+}
+
+/// Exact accounting snapshot for bounded queue invariants.
+@derive(Copy, Eq)
+pub struct QueueCounters {
+    pub accepted: u64
+    pub flushed: u64
+    pub dropped: u64
+    pub queued: u64
+}
+
+pub fn QueueCounters.is_consistent(q: QueueCounters) -> bool {
+    q.accepted == q.flushed + q.dropped + q.queued
+}
+
+test "QueueCounters invariant holds" {
+    let stats = QueueCounters { accepted: 100, flushed: 80, dropped: 5, queued: 15 }
+    assert stats.is_consistent()
+}

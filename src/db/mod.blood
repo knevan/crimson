@@ -1,0 +1,24 @@
+namespace crimson.db
+
+/// Compression algorithm applied to stored telemetry payload blobs.
+@derive(Copy, Eq)
+pub enum Compression {
+    None
+    Zstd
+    Deflate
+}
+
+/// Metadata describing one logical time partition in Turso storage.
+@derive(Copy, Eq)
+pub struct PartitionMeta {
+    pub day: crimson.core.DayKey
+    pub schema_version: u32
+    pub batch_count: u64
+    pub total_bytes: u64
+}
+
+/// Abstract database service boundary enabling Turso Remote, Turso Native FFI,
+/// and deterministic in-memory test backends behind one uniform effect.
+pub service Store {
+    fn health_check() -> bool fails { crimson.core.Error }
+}

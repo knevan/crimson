@@ -1,0 +1,5 @@
+namespace crimson
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    crimson.cli.run()
+}

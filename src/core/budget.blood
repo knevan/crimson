@@ -1,0 +1,281 @@
+namespace crimson.core
+
+/// Logical memory subsystem accounted by the Unified Memory Governor.
+@derive(Copy, Eq)
+pub enum MemoryPool {
+    IngestBody
+    Queue
+    Scratch
+    QueryCache
+    WriterBuffer
+}
+
+/// Optional per-pool hard ceilings under the global governor limit.
+@derive(Copy, Eq)
+pub struct MemoryLimits {
+    pub global_limit: u64
+    pub ingest_body_cap: u64
+    pub queue_cap: u64
+    pub scratch_cap: u64
+    pub query_cache_cap: u64
+    pub writer_buffer_cap: u64
+}
+
+/// Snapshot of current memory reservations across every subsystem.
+@derive(Copy, Eq)
+pub struct MemorySnapshot {
+    pub global_limit: u64
+    pub total_used: u64
+    pub ingest_body_used: u64
+    pub queue_used: u64
+    pub scratch_used: u64
+    pub query_cache_used: u64
+    pub writer_buffer_used: u64
+}
+
+/// Explicit reservation token returned on successful governor admission.
+@derive(Copy, Eq)
+pub struct Reservation {
+    pub pool: MemoryPool
+    pub bytes: u64
+}
+
+/// Pure, overflow-safe Unified Memory Governor enforcing MEM-01..MEM-05.
+@derive(Copy, Eq)
+pub struct MemoryGovernor {
+    pub limits: MemoryLimits
+    pub ingest_body_used: u64
+    pub queue_used: u64
+    pub scratch_used: u64
+    pub query_cache_used: u64
+    pub writer_buffer_used: u64
+    pub total_used: u64
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { Error } {
+    if b > std.u64.MAX - a {
+        fail Error.capacity_exceeded("memory reservation byte count overflow")
+    }
+    a + b
+}
+
+pub fn MemoryLimits.uniform(global_limit: u64) -> MemoryLimits fails { Error } {
+    if global_limit == 0 {
+        fail Error.invalid_input("global memory limit must be greater than zero")
+    }
+    MemoryLimits {
+        global_limit: global_limit
+        ingest_body_cap: global_limit
+        queue_cap: global_limit
+        scratch_cap: global_limit
+        query_cache_cap: global_limit
+        writer_buffer_cap: global_limit
+    }
+}
+
+pub fn MemoryLimits.validate(l: MemoryLimits) fails { Error } {
+    if l.global_limit == 0 {
+        fail Error.invalid_input("global memory limit must be greater than zero")
+    }
+    if l.ingest_body_cap > l.global_limit
+        || l.queue_cap > l.global_limit
+        || l.scratch_cap > l.global_limit
+        || l.query_cache_cap > l.global_limit
+        || l.writer_buffer_cap > l.global_limit
+    {
+        fail Error.invalid_input("per-pool memory cap cannot exceed global_limit")
+    }
+}
+
+pub fn MemoryGovernor.new(limits: MemoryLimits) -> MemoryGovernor fails { Error } {
+    limits.validate()?
+    MemoryGovernor {
+        limits: limits
+        ingest_body_used: 0
+        queue_used: 0
+        scratch_used: 0
+        query_cache_used: 0
+        writer_buffer_used: 0
+        total_used: 0
+    }
+}
+
+pub fn MemoryGovernor.used_in(g: MemoryGovernor, pool: MemoryPool) -> u64 {
+    match pool {
+        .IngestBody => g.ingest_body_used
+        .Queue => g.queue_used
+        .Scratch => g.scratch_used
+        .QueryCache => g.query_cache_used
+        .WriterBuffer => g.writer_buffer_used
+    }
+}
+
+pub fn MemoryGovernor.cap_of(g: MemoryGovernor, pool: MemoryPool) -> u64 {
+    match pool {
+        .IngestBody => g.limits.ingest_body_cap
+        .Queue => g.limits.queue_cap
+        .Scratch => g.limits.scratch_cap
+        .QueryCache => g.limits.query_cache_cap
+        .WriterBuffer => g.limits.writer_buffer_cap
+    }
+}
+
+priv fn set_used(mut g: MemoryGovernor, pool: MemoryPool, value: u64) {
+    match pool {
+        .IngestBody => { g.ingest_body_used = value }
+        .Queue => { g.queue_used = value }
+        .Scratch => { g.scratch_used = value }
+        .QueryCache => { g.query_cache_used = value }
+        .WriterBuffer => { g.writer_buffer_used = value }
+    }
+}
+
+pub fn MemoryGovernor.available_global(g: MemoryGovernor) -> u64 {
+    if g.total_used >= g.limits.global_limit {
+        0
+    } else {
+        g.limits.global_limit - g.total_used
+    }
+}
+
+pub fn MemoryGovernor.available_in(g: MemoryGovernor, pool: MemoryPool) -> u64 {
+    let global_avail = g.available_global()
+    let used = g.used_in(pool)
+    let cap = g.cap_of(pool)
+    let pool_avail = if used >= cap { 0 } else { cap - used }
+    std.num.min(global_avail, pool_avail)
+}
+
+pub fn MemoryGovernor.reserve(mut g: MemoryGovernor, pool: MemoryPool, bytes: u64) -> Reservation fails { Error } {
+    if bytes == 0 {
+        return Reservation { pool: pool, bytes: 0 }
+    }
+    let next_total = checked_add(g.total_used, bytes)?
+    let cur_pool = g.used_in(pool)
+    let next_pool = checked_add(cur_pool, bytes)?
+    if next_total > g.limits.global_limit {
+        fail Error.capacity_exceeded("global memory budget exceeded")
+    }
+    if next_pool > g.cap_of(pool) {
+        fail Error.capacity_exceeded("pool memory cap exceeded")
+    }
+    set_used(mut g, pool, next_pool)
+    g.total_used = next_total
+    Reservation { pool: pool, bytes: bytes }
+}
+
+pub fn MemoryGovernor.release(mut g: MemoryGovernor, res: Reservation) fails { Error } {
+    if res.bytes == 0 {
+        return
+    }
+    let cur_pool = g.used_in(res.pool)
+    if res.bytes > cur_pool || res.bytes > g.total_used {
+        fail Error.invalid_input("attempted to release more memory than reserved")
+    }
+    set_used(mut g, res.pool, cur_pool - res.bytes)
+    g.total_used -= res.bytes
+}
+
+/// Atomically moves reserved bytes from `res.pool` to `target` without changing `total_used`.
+pub fn MemoryGovernor.transfer(
+    mut g: MemoryGovernor,
+    res: Reservation,
+    target: MemoryPool,
+) -> Reservation fails { Error } {
+    if res.bytes == 0 || res.pool == target {
+        return Reservation { pool: target, bytes: res.bytes }
+    }
+    let src_used = g.used_in(res.pool)
+    if res.bytes > src_used {
+        fail Error.invalid_input("transfer exceeds source pool reservation")
+    }
+    let dst_used = g.used_in(target)
+    let next_dst = checked_add(dst_used, res.bytes)?
+    if next_dst > g.cap_of(target) {
+        fail Error.capacity_exceeded("destination pool memory cap exceeded")
+    }
+    set_used(mut g, res.pool, src_used - res.bytes)
+    set_used(mut g, target, next_dst)
+    Reservation { pool: target, bytes: res.bytes }
+}
+
+pub fn MemoryGovernor.snapshot(g: MemoryGovernor) -> MemorySnapshot {
+    MemorySnapshot {
+        global_limit: g.limits.global_limit
+        total_used: g.total_used
+        ingest_body_used: g.ingest_body_used
+        queue_used: g.queue_used
+        scratch_used: g.scratch_used
+        query_cache_used: g.query_cache_used
+        writer_buffer_used: g.writer_buffer_used
+    }
+}
+
+/// Verifies MEM-01 and MEM-02 invariants across all pools.
+pub fn MemoryGovernor.invariants_hold(g: MemoryGovernor) -> bool {
+    let sum_a = g.ingest_body_used
+    if g.queue_used > std.u64.MAX - sum_a { return false }
+    let sum_b = sum_a + g.queue_used
+    if g.scratch_used > std.u64.MAX - sum_b { return false }
+    let sum_c = sum_b + g.scratch_used
+    if g.query_cache_used > std.u64.MAX - sum_c { return false }
+    let sum_d = sum_c + g.query_cache_used
+    if g.writer_buffer_used > std.u64.MAX - sum_d { return false }
+    let sum = sum_d + g.writer_buffer_used
+
+    sum == g.total_used
+        && g.total_used <= g.limits.global_limit
+        && g.ingest_body_used <= g.limits.ingest_body_cap
+        && g.queue_used <= g.limits.queue_cap
+        && g.scratch_used <= g.limits.scratch_cap
+        && g.query_cache_used <= g.limits.query_cache_cap
+        && g.writer_buffer_used <= g.limits.writer_buffer_cap
+}
+
+test "MemoryGovernor reserves transfers and releases atomically" {
+    let limits = MemoryLimits {
+        global_limit: 1000
+        ingest_body_cap: 600
+        queue_cap: 700
+        scratch_cap: 300
+        query_cache_cap: 500
+        writer_buffer_cap: 400
+    }
+    let gov = MemoryGovernor.new(limits)?
+    assert gov.invariants_hold()
+
+    let r1 = gov.reserve(.IngestBody, 500)?
+    assert gov.total_used == 500
+    assert gov.available_in(.IngestBody) == 100
+    assert gov.invariants_hold()
+
+    // Exceeds ingest_body_cap (600)
+    assert (try gov.reserve(.IngestBody, 200)).is_err()
+    assert gov.total_used == 500
+
+    // Overflow guard
+    assert (try gov.reserve(.Queue, std.u64.MAX)).is_err()
+    assert gov.total_used == 500
+
+    // Transfer from IngestBody -> Queue preserves total_used
+    let r2 = gov.transfer(r1, .Queue)?
+    assert r2.pool == .Queue
+    assert gov.used_in(.IngestBody) == 0
+    assert gov.used_in(.Queue) == 500
+    assert gov.total_used == 500
+    assert gov.invariants_hold()
+
+    // Transfer exceeding destination cap leaves state untouched
+    assert (try gov.transfer(r2, .Scratch)).is_err()
+    assert gov.used_in(.Queue) == 500
+    assert gov.used_in(.Scratch) == 0
+    assert gov.invariants_hold()
+
+    // Over-release rejected cleanly
+    assert (try gov.release(Reservation { pool: .Queue, bytes: 999 })).is_err()
+    assert gov.total_used == 500
+
+    gov.release(r2)?
+    assert gov.total_used == 0
+    assert gov.invariants_hold()
+}

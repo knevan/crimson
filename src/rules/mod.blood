@@ -1,0 +1,24 @@
+namespace crimson.rules
+
+/// Alert and SLO evaluation rule kind.
+@derive(Copy, Eq)
+pub enum RuleKind {
+    LogCount
+    MetricThreshold
+    MetricAnomaly
+    RequestSli
+    ErrorRegression
+    SloBurnRate
+}
+
+/// Supported notification delivery channels.
+@derive(Copy, Eq)
+pub enum ChannelKind {
+    WebhookJson
+    Slack
+    Discord
+    Teams
+    Telegram
+    PagerDuty
+    EmailSmtp
+}

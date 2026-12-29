@@ -1,0 +1,65 @@
+namespace crimson.core
+
+/// Shared typed error for domain, configuration, storage, and ingest validation.
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub enum Error.Kind {
+    InvalidInput
+    InvalidConfig
+    CapacityExceeded
+    NotFound
+    Storage
+    Transport
+    Unauthorized
+    Timeout
+}
+
+pub fn Error.invalid_input(message: str) -> Error {
+    Error { kind: .InvalidInput, message: message.clone() }
+}
+
+pub fn Error.invalid_config(message: str) -> Error {
+    Error { kind: .InvalidConfig, message: message.clone() }
+}
+
+pub fn Error.capacity_exceeded(message: str) -> Error {
+    Error { kind: .CapacityExceeded, message: message.clone() }
+}
+
+pub fn Error.storage(message: str) -> Error {
+    Error { kind: .Storage, message: message.clone() }
+}
+
+pub fn Error.not_found(message: str) -> Error {
+    Error { kind: .NotFound, message: message.clone() }
+}
+
+pub fn Error.transport(message: str) -> Error {
+    Error { kind: .Transport, message: message.clone() }
+}
+
+pub fn Error.unauthorized(message: str) -> Error {
+    Error { kind: .Unauthorized, message: message.clone() }
+}
+
+pub fn Error.timeout(message: str) -> Error {
+    Error { kind: .Timeout, message: message.clone() }
+}
+
+pub fn Error.format(e: Error) -> str {
+    let label = match e.kind {
+        .InvalidInput => "invalid_input"
+        .InvalidConfig => "invalid_config"
+        .CapacityExceeded => "capacity_exceeded"
+        .NotFound => "not_found"
+        .Storage => "storage"
+        .Transport => "transport"
+        .Unauthorized => "unauthorized"
+        .Timeout => "timeout"
+    }
+    "${label}: ${e.message}"
+}

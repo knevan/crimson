@@ -1,0 +1,90 @@
+namespace crimson.core
+
+/// Monotonic or wall-clock timestamp in nanoseconds since Unix epoch.
+@derive(Copy, Eq, Ord)
+pub struct TimestampNs {
+    pub raw: u64
+}
+
+/// Duration or offset in milliseconds.
+@derive(Copy, Eq, Ord)
+pub struct Millis {
+    pub raw: u64
+}
+
+/// UTC calendar day partition key in `YYYYMMDD` packed form.
+@derive(Copy, Eq, Ord)
+pub struct DayKey {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+}
+
+/// Telemetry signal family stored and queried by Crimson.
+@derive(Copy, Eq)
+pub enum SignalKind {
+    Traces
+    Logs
+    Metrics
+}
+
+/// Normalized log/event severity aligned with OpenTelemetry severity numbers.
+@derive(Copy, Eq, Ord)
+pub enum Severity {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+}
+
+/// Bounded memory accounting unit in bytes.
+@derive(Copy, Eq, Ord)
+pub struct ByteBudget {
+    pub limit_bytes: u64
+    pub used_bytes: u64
+}
+
+pub fn DayKey.from_ymd(year: u16, month: u8, day: u8) -> DayKey fails { Error } {
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 {
+        fail Error.invalid_input("invalid UTC calendar day")
+    }
+    DayKey { year: year, month: month, day: day }
+}
+
+pub fn ByteBudget.new(limit_bytes: u64) -> ByteBudget fails { Error } {
+    if limit_bytes == 0 {
+        fail Error.invalid_input("byte budget limit must be greater than zero")
+    }
+    ByteBudget { limit_bytes: limit_bytes, used_bytes: 0 }
+}
+
+pub fn ByteBudget.available(b: ByteBudget) -> u64 {
+    if b.used_bytes >= b.limit_bytes {
+        0
+    } else {
+        b.limit_bytes - b.used_bytes
+    }
+}
+
+pub fn ByteBudget.can_reserve(b: ByteBudget, bytes: u64) -> bool {
+    bytes <= b.available()
+}
+
+test "DayKey validates bounds" {
+    let day = DayKey.from_ymd(2026, 12, 29)?
+    assert day.year == 2026
+    assert day.month == 12
+    assert day.day == 29
+
+    let bad = try DayKey.from_ymd(2026, 13, 1)
+    assert bad.is_err()
+}
+
+test "ByteBudget enforces limit" {
+    let budget = ByteBudget.new(1024)?
+    assert budget.available() == 1024
+    assert budget.can_reserve(512)
+    assert !budget.can_reserve(2048)
+}

@@ -1,0 +1,33 @@
+namespace crimson.analytics
+
+/// Closed-open UTC nanosecond query window `[start, end)`.
+@derive(Copy, Eq)
+pub struct TimeRange {
+    pub start: crimson.core.TimestampNs
+    pub end: crimson.core.TimestampNs
+}
+
+/// Ordering direction for analytics result streams.
+@derive(Copy, Eq)
+pub enum SortOrder {
+    NewestFirst
+    OldestFirst
+}
+
+pub fn TimeRange.new(
+    start: crimson.core.TimestampNs,
+    end: crimson.core.TimestampNs,
+) -> TimeRange fails { crimson.core.Error } {
+    if end.raw < start.raw {
+        fail crimson.core.Error.invalid_input("analytics time range end precedes start")
+    }
+    TimeRange { start: start, end: end }
+}
+
+test "TimeRange rejects inverted bounds" {
+    let ok = TimeRange.new(crimson.core.TimestampNs { raw: 10 }, crimson.core.TimestampNs { raw: 20 })?
+    assert ok.end.raw == 20
+
+    let bad = try TimeRange.new(crimson.core.TimestampNs { raw: 20 }, crimson.core.TimestampNs { raw: 10 })
+    assert bad.is_err()
+}

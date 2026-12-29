@@ -1,0 +1,14 @@
+namespace crimson
+
+pub fn name() -> str {
+    "crimson"
+}
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+test "package metadata" {
+    assert name() == "crimson"
+    assert version() == "0.1.0"
+}

@@ -1,0 +1,201 @@
+namespace crimson.core
+
+/// Threshold configuration for the pure incident & health state machine (INC-05).
+@derive(Copy, Eq, Hash)
+pub struct IncidentConfig {
+    pub fail_threshold: u32
+    pub recover_threshold: u32
+}
+
+/// Deterministic lifecycle state of a monitored target (INC-01..INC-05).
+@derive(Copy, Eq, Hash)
+pub enum HealthState {
+    Unknown
+    Healthy
+    Degraded { consecutive_failures: u32 }
+    Down { since_ms: u64, consecutive_successes: u32 }
+    Recovered { at_ms: u64 }
+}
+
+/// Outcome emitted by each observation fed into `IncidentMachine`.
+@derive(Copy, Eq)
+pub enum IncidentEvent {
+    NoChange
+    Opened { at_ms: u64 }
+    Recovered { down_since_ms: u64, recovered_at_ms: u64 }
+    IgnoredStale
+}
+
+/// Pure, monotonic health & incident transition engine.
+@derive(Eq, Hash)
+pub struct IncidentMachine {
+    pub config: IncidentConfig
+    pub state: HealthState
+    pub last_ts_ms: Option<u64>
+    pub open_incident: bool
+    pub opened_count: u64
+    pub recovered_count: u64
+}
+
+pub fn IncidentConfig.new(fail_threshold: u32, recover_threshold: u32) -> IncidentConfig fails { Error } {
+    if fail_threshold == 0 || recover_threshold == 0 {
+        fail Error.invalid_input("incident fail_threshold and recover_threshold must be >= 1")
+    }
+    IncidentConfig {
+        fail_threshold: fail_threshold
+        recover_threshold: recover_threshold
+    }
+}
+
+pub fn IncidentMachine.new(config: IncidentConfig) -> IncidentMachine fails { Error } {
+    let valid = IncidentConfig.new(config.fail_threshold, config.recover_threshold)?
+    IncidentMachine {
+        config: valid
+        state: .Unknown
+        last_ts_ms: .None
+        open_incident: false
+        opened_count: 0
+        recovered_count: 0
+    }
+}
+
+pub fn HealthState.is_down(s: HealthState) -> bool {
+    match s {
+        .Down { .. } => true
+        _ => false
+    }
+}
+
+/// Verifies INC-02 (alternating lifecycle) and INC-05 (positive thresholds).
+pub fn IncidentMachine.invariants_hold(m: IncidentMachine) -> bool {
+    let expected_opened = if m.open_incident {
+        if m.recovered_count == std.u64.MAX { return false }
+        m.recovered_count + 1
+    } else {
+        m.recovered_count
+    }
+    m.config.fail_threshold >= 1
+        && m.config.recover_threshold >= 1
+        && m.open_incident == m.state.is_down()
+        && m.opened_count == expected_opened
+}
+
+/// Advances the state machine with one observation at monotonic timestamp `ts_ms`.
+///
+/// Stale observations (`ts_ms < last_ts_ms`) return `.IgnoredStale` without mutation (INC-01).
+pub fn IncidentMachine.observe(
+    mut m: IncidentMachine,
+    ok: bool,
+    ts_ms: u64,
+) -> IncidentEvent {
+    if m.last_ts_ms is .Some(prev) {
+        if ts_ms < prev {
+            return .IgnoredStale
+        }
+    }
+    m.last_ts_ms = .Some(ts_ms)
+
+    if ok {
+        match m.state {
+            .Unknown => {
+                m.state = .Healthy
+                .NoChange
+            }
+            .Healthy => .NoChange
+            .Recovered { .. } => {
+                m.state = .Healthy
+                .NoChange
+            }
+            .Degraded { .. } => {
+                m.state = .Healthy
+                .NoChange
+            }
+            .Down { since_ms, consecutive_successes } => {
+                let next_ok = consecutive_successes + 1
+                if next_ok >= m.config.recover_threshold {
+                    m.state = .Recovered { at_ms: ts_ms }
+                    m.open_incident = false
+                    m.recovered_count += 1
+                    .Recovered { down_since_ms: since_ms, recovered_at_ms: ts_ms }
+                } else {
+                    m.state = .Down { since_ms: since_ms, consecutive_successes: next_ok }
+                    .NoChange
+                }
+            }
+        }
+    } else {
+        match m.state {
+            .Unknown | .Healthy | .Recovered { .. } => {
+                if 1u32 >= m.config.fail_threshold {
+                    m.state = .Down { since_ms: ts_ms, consecutive_successes: 0 }
+                    m.open_incident = true
+                    m.opened_count += 1
+                    .Opened { at_ms: ts_ms }
+                } else {
+                    m.state = .Degraded { consecutive_failures: 1 }
+                    .NoChange
+                }
+            }
+            .Degraded { consecutive_failures } => {
+                let next_fail = consecutive_failures + 1
+                if next_fail >= m.config.fail_threshold {
+                    m.state = .Down { since_ms: ts_ms, consecutive_successes: 0 }
+                    m.open_incident = true
+                    m.opened_count += 1
+                    .Opened { at_ms: ts_ms }
+                } else {
+                    m.state = .Degraded { consecutive_failures: next_fail }
+                    .NoChange
+                }
+            }
+            .Down { since_ms, .. } => {
+                // Any failure resets recovery streak while keeping the incident open.
+                m.state = .Down { since_ms: since_ms, consecutive_successes: 0 }
+                .NoChange
+            }
+        }
+    }
+}
+
+test "IncidentMachine follows thresholds and guards monotonic timestamps" {
+    let cfg = IncidentConfig.new(2, 2)?
+    let m = IncidentMachine.new(cfg)?
+    assert m.invariants_hold()
+
+    assert m.observe(true, 100) == .NoChange
+    assert m.state == .Healthy
+
+    // Stale timestamp ignored without altering state.
+    assert m.observe(false, 50) == .IgnoredStale
+    assert m.state == .Healthy
+    assert m.last_ts_ms == .Some(100)
+
+    // 1st failure -> Degraded; 2nd failure -> Down + Opened.
+    assert m.observe(false, 200) == .NoChange
+    assert m.state == .Degraded { consecutive_failures: 1 }
+    assert m.observe(false, 300) == .Opened { at_ms: 300 }
+    assert m.open_incident
+    assert m.invariants_hold()
+
+    // Interleaved success then failure resets recovery counter.
+    assert m.observe(true, 400) == .NoChange
+    assert m.observe(false, 500) == .NoChange
+    assert m.state == .Down { since_ms: 300, consecutive_successes: 0 }
+
+    // 2 consecutive successes -> Recovered event.
+    assert m.observe(true, 600) == .NoChange
+    assert m.observe(true, 700) == .Recovered { down_since_ms: 300, recovered_at_ms: 700 }
+    assert !m.open_incident
+    assert m.invariants_hold()
+
+    // Next success settles into Healthy.
+    assert m.observe(true, 800) == .NoChange
+    assert m.state == .Healthy
+    assert m.opened_count == 1
+    assert m.recovered_count == 1
+}
+
+test "IncidentConfig rejects zero thresholds" {
+    assert (try IncidentConfig.new(0, 1)).is_err()
+    assert (try IncidentConfig.new(1, 0)).is_err()
+}

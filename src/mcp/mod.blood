@@ -1,0 +1,16 @@
+namespace crimson.mcp
+
+/// Transport mode for Crimson's read-only AI agent MCP server.
+@derive(Copy, Eq)
+pub enum Transport {
+    Stdio
+    StreamableHttp
+}
+
+/// Defense-in-depth framing options for untrusted telemetry returned to LLMs.
+@derive(Copy, Eq)
+pub struct SafetyOptions {
+    pub wrap_untrusted_text: bool
+    pub max_payload_bytes: u64
+    pub redact_secrets: bool
+}

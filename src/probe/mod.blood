@@ -1,0 +1,22 @@
+namespace crimson.probe
+
+/// Active and passive probe types supported by the probe subsystem.
+@derive(Copy, Eq)
+pub enum Kind {
+    Http
+    Tcp
+    Dns
+    TlsCertificate
+    Heartbeat
+    PrometheusScrape
+    HostMetrics
+}
+
+/// Deterministic health state of a probed target.
+@derive(Copy, Eq)
+pub enum HealthState {
+    Unknown
+    Healthy
+    Degraded { consecutive_failures: u32 }
+    Down { since_ms: u64, consecutive_successes: u32 }
+}
