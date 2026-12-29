@@ -29,6 +29,7 @@ pub fn WorkerScratch.reset(mut s: WorkerScratch) {
 }
 
 /// Zero-allocation in-place ASCII byte lowercase helper for hot-path header/key scans.
+@inline(always)
 pub fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65 && b <= 90 { b + 32 } else { b }
 }

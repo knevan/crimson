@@ -20,15 +20,41 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: crimson-windows-x86_64.exe
+            turso_lib: turso_sqlite3.lib
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: crimson-linux-x86_64-gnu
+            turso_lib: libturso_sqlite3.a
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: crimson-linux-arm64
+            turso_lib: libturso_sqlite3.a
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: crimson-linux-x86_64-musl
+            turso_lib: libturso_sqlite3.a
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools (Linux musl target)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build embedded TursoDB staticlib
+        shell: bash
+        run: |
+          git clone --depth 1 https://github.com/tursodatabase/turso.git /tmp/turso-src
+          CARGO_PROFILE_RELEASE_DEBUG=0 cargo build \
+            --manifest-path /tmp/turso-src/Cargo.toml \
+            -p turso_sqlite3 --release --lib --target ${{ matrix.target }}
+          mkdir -p vendor/lib
+          cp "/tmp/turso-src/target/${{ matrix.target }}/release/${{ matrix.turso_lib }}" "vendor/lib/${{ matrix.turso_lib }}"
 
       - name: Install Blood toolchain (Linux)
         if: runner.os != 'Windows'

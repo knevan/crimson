@@ -1,9 +1,11 @@
 namespace crimson.db
 
-/// Reusable per-worker scratch buffers for Zstd compression/decompression (STR-04).
+/// Reusable per-worker scratch buffers for Zstd and fast DEFLATE compression/decompression (STR-04).
 pub struct CodecScratch {
     pub compress_scratch: std.compress.zstd.CompressScratch
     pub decompress_scratch: std.compress.zstd.DecompressScratch
+    pub deflate_compress_scratch: std.compress.deflate.CompressScratch
+    pub deflate_decompress_scratch: std.compress.deflate.InflateScratch
     pub work_buf: Vec<u8>
 }
 
@@ -11,9 +13,14 @@ pub fn CodecScratch.new() -> CodecScratch {
     CodecScratch {
         compress_scratch: std.compress.zstd.CompressScratch.new()
         decompress_scratch: std.compress.zstd.DecompressScratch.new()
+        deflate_compress_scratch: std.compress.deflate.CompressScratch.new()
+        deflate_decompress_scratch: std.compress.deflate.InflateScratch.new()
         work_buf: Vec.new<u8>()
     }
 }
+
+/// Minimum payload length before attempting fast ingest compression.
+pub const FAST_COMPRESS_MIN_BYTES: u64 = 256
 
 /// Result of adaptive payload compression (STR-04).
 pub struct EncodedPayload {
@@ -36,12 +43,48 @@ pub fn compress_adaptive(input: [u8], mut scratch: CodecScratch) -> EncodedPaylo
         mut scratch.work_buf,
     )
     if written > 0 && written < raw_len {
-        let out = Vec.with_capacity<u8>(written)
-        for i in 0..written {
-            out.push(scratch.work_buf[i])
-        }
         EncodedPayload {
             compression: .Zstd
+            bytes: scratch.work_buf[0..written].to_vec()
+            raw_len: raw_len
+        }
+    } else {
+        EncodedPayload {
+            compression: .None
+            bytes: input.to_vec()
+            raw_len: raw_len
+        }
+    }
+}
+
+/// High-throughput ingest compression using DEFLATE level 1 with pooled scratch buffers,
+/// bypassing compression for tiny or incompressible payloads.
+pub fn compress_adaptive_fast(input: [u8], mut scratch: CodecScratch) -> EncodedPayload {
+    let raw_len = input.len()
+    if raw_len == 0 {
+        return EncodedPayload { compression: .None, bytes: [], raw_len: 0 }
+    }
+    if raw_len < FAST_COMPRESS_MIN_BYTES {
+        return EncodedPayload {
+            compression: .None
+            bytes: input.to_vec()
+            raw_len: raw_len
+        }
+    }
+    scratch.work_buf.clear()
+    let written = std.compress.deflate.deflate_level_with_scratch_into(
+        input,
+        1u8,
+        mut scratch.deflate_compress_scratch,
+        mut scratch.work_buf,
+    )
+    if written > 0 && written < raw_len {
+        let out = scratch.work_buf[0..written].to_vec()
+        if scratch.work_buf.cap() > 1_048_576 {
+            scratch.work_buf = Vec.new<u8>()
+        }
+        EncodedPayload {
+            compression: .Deflate
             bytes: out
             raw_len: raw_len
         }
@@ -85,14 +128,27 @@ pub fn decompress_payload(
             if written != raw_len {
                 fail crimson.core.Error.storage("zstd payload length mismatch against rollup raw_len")
             }
-            let out = Vec.with_capacity<u8>(written)
-            for i in 0..written {
-                out.push(scratch.work_buf[i])
-            }
-            out
+            scratch.work_buf[0..written].to_vec()
         }
         .Deflate => {
-            fail crimson.core.Error.storage("deflate decoding is reserved for legacy imports")
+            scratch.work_buf.clear()
+            let opts = std.compress.deflate.Options {
+                max_out: max_out
+                max_blocks: std.u64.MAX
+                size_hint: raw_len
+            }
+            let written = std.compress.deflate.inflate_with_scratch_into(
+                data,
+                opts,
+                mut scratch.deflate_decompress_scratch,
+                mut scratch.work_buf,
+            ) catch {
+                e => fail crimson.core.Error.storage("deflate decompress failed: ${std.text.show(e)}")
+            }
+            if written != raw_len {
+                fail crimson.core.Error.storage("deflate payload length mismatch against rollup raw_len")
+            }
+            scratch.work_buf[0..written].to_vec()
         }
     }
 }
@@ -234,6 +290,15 @@ test "adaptive Zstd codec compresses repetitive data and bypasses tiny data" {
     assert dec.len() == rep.len()
     assert dec[0] == 65u8
     assert dec[511] == 65u8
+
+    // Fast DEFLATE level-1 codec compresses repetitive >=256B payloads and round-trips cleanly.
+    let enc_fast = compress_adaptive_fast(rep.view_of(), mut scratch)
+    assert enc_fast.compression == .Deflate
+    assert enc_fast.bytes.len() < rep.len()
+    let dec_fast = decompress_payload(enc_fast.compression, enc_fast.bytes.view_of(), enc_fast.raw_len, 4096, mut scratch)?
+    assert dec_fast.len() == rep.len()
+    assert dec_fast[0] == 65u8
+    assert dec_fast[511] == 65u8
 }
 
 test "TraceBloom, LatencySketch, and PostingBitmap round-trip cleanly" {

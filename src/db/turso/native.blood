@@ -30,6 +30,7 @@ pub struct NativeDriver {
     pub status: NativeStatus
     pub connected: bool
     priv raw_handle: u64
+    priv insert_stmt: u64
 }
 
 pub fn NativeOptions.local_mvcc(path: str) -> NativeOptions {
@@ -91,16 +92,22 @@ pub fn NativeDriver.open(move options: NativeOptions) -> NativeDriver needs { Tu
         ffi_close(handle)
     }
     ffi_apply_schema(handle)?
+    let insert_stmt = ffi_prepare_insert_batch(handle)?
     NativeDriver {
         options: options
         status: .Ready
         connected: true
         raw_handle: handle
+        insert_stmt: insert_stmt
     }
 }
 
 /// Closes the underlying embedded TursoDB connection handle.
 pub fn NativeDriver.close(mut d: NativeDriver) needs { TursoC } {
+    if d.insert_stmt != 0 {
+        ffi_finalize_stmt(d.insert_stmt)
+        d.insert_stmt = 0
+    }
     if d.connected && d.raw_handle != 0 {
         ffi_close(d.raw_handle)
         d.raw_handle = 0
@@ -137,7 +144,11 @@ pub fn NativeDriver.write_batches(
     if !d.connected || d.raw_handle == 0 {
         fail crimson.core.Error.storage("TursoDB handle is closed")
     }
-    ffi_write_batches(d.raw_handle, batches)?
+    if d.insert_stmt != 0 {
+        ffi_write_batches_stmt(d.raw_handle, d.insert_stmt, batches)?
+    } else {
+        ffi_write_batches(d.raw_handle, batches)?
+    }
 }
 
 /// Returns the number of persisted telemetry batches in TursoDB.

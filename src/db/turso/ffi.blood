@@ -3,6 +3,7 @@ namespace crimson.db.turso
 pub const SQLITE_OK: i32 = 0
 pub const SQLITE_ROW: i32 = 100
 pub const SQLITE_DONE: i32 = 101
+pub const SQLITE_STATIC: u64 = 0
 pub const SQLITE_TRANSIENT: u64 = 0xffffffffffffffff
 
 /// Isolated C ABI surface for statically embedded **TursoDB** (`turso_sqlite3`).
@@ -158,6 +159,7 @@ pub fn ffi_open(path: str, mvcc_enabled: bool, busy_timeout_ms: u64) -> u64 need
             fail crimson.core.Error.storage("TursoDB failed to enable MVCC journal mode (rc=${std.text.show(pragma_rc)})")
         }
     }
+    let _ = try cstr_exec(db, "PRAGMA cache_size = -4000")
     db
 }
 
@@ -210,34 +212,47 @@ pub fn ffi_query_scalar_u64(db: u64, sql: str) -> u64 needs { TursoC } fails { c
     if v < 0 { 0 } else { v.to_u64() }
 }
 
-pub fn ffi_write_batches(db: u64, batches: [crimson.db.TelemetryBatch]) -> crimson.db.WriteOutcome needs { TursoC } fails { crimson.core.Error } {
+priv const INSERT_BATCH_SQL: str = "INSERT OR IGNORE INTO telemetry_batches (node_instance_id, batch_seq, day_key, signal, schema_version, compression, raw_len, payload, trace_filter) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+
+pub fn ffi_prepare_insert_batch(db: u64) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    cstr_prepare(db, INSERT_BATCH_SQL)?
+}
+
+pub fn ffi_finalize_stmt(stmt: u64) needs { TursoC } {
+    if stmt != 0 {
+        let _ = TursoC.sqlite3_finalize(stmt)
+    }
+}
+
+pub fn ffi_write_batches_stmt(
+    db: u64,
+    stmt: u64,
+    batches: [crimson.db.TelemetryBatch],
+) -> crimson.db.WriteOutcome needs { TursoC } fails { crimson.core.Error } {
     if batches.is_empty() {
         return crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
     }
-    let sql = "INSERT OR IGNORE INTO telemetry_batches (node_instance_id, batch_seq, day_key, signal, schema_version, compression, raw_len, payload, trace_filter) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-    let stmt = cstr_prepare(db, sql)?
-    defer {
-        let _ = TursoC.sqlite3_finalize(stmt)
-    }
     ffi_exec(db, "BEGIN")?
     errdefer {
+        let _ = TursoC.sqlite3_reset(stmt)
         let _ = try ffi_exec(db, "ROLLBACK")
     }
     let inserted: u64 = 0
     let deduplicated: u64 = 0
     for i in 0..batches.len() {
-        let b = batches[i]
-        let node_bytes = std.bytes.of_str(b.id.node_instance_id)
+        let node_bytes: [u8] = batches[i].id.node_instance_id
+        let payload_view = batches[i].payload.view_of()
+        let filter_view = batches[i].trace_filter_bytes.view_of()
         let _ = TursoC.sqlite3_reset(stmt)
-        let r1 = TursoC.sqlite3_bind_text(stmt, 1, node_bytes.view_of(), node_bytes.len().to_i32(), SQLITE_TRANSIENT)
-        let r2 = TursoC.sqlite3_bind_int64(stmt, 2, b.id.batch_seq.value.to_i64())
-        let r3 = TursoC.sqlite3_bind_int64(stmt, 3, day_to_i64(b.day))
-        let r4 = TursoC.sqlite3_bind_int64(stmt, 4, signal_to_i64(b.signal))
-        let r5 = TursoC.sqlite3_bind_int64(stmt, 5, b.schema_version.to_i64())
-        let r6 = TursoC.sqlite3_bind_int64(stmt, 6, compression_to_i64(b.compression))
-        let r7 = TursoC.sqlite3_bind_int64(stmt, 7, b.raw_len.to_i64())
-        let r8 = TursoC.sqlite3_bind_blob(stmt, 8, b.payload.view_of(), b.payload.len().to_i32(), SQLITE_TRANSIENT)
-        let r9 = TursoC.sqlite3_bind_blob(stmt, 9, b.trace_filter_bytes.view_of(), b.trace_filter_bytes.len().to_i32(), SQLITE_TRANSIENT)
+        let r1 = TursoC.sqlite3_bind_text(stmt, 1, node_bytes, node_bytes.len().to_i32(), SQLITE_STATIC)
+        let r2 = TursoC.sqlite3_bind_int64(stmt, 2, batches[i].id.batch_seq.value.to_i64())
+        let r3 = TursoC.sqlite3_bind_int64(stmt, 3, day_to_i64(batches[i].day))
+        let r4 = TursoC.sqlite3_bind_int64(stmt, 4, signal_to_i64(batches[i].signal))
+        let r5 = TursoC.sqlite3_bind_int64(stmt, 5, batches[i].schema_version.to_i64())
+        let r6 = TursoC.sqlite3_bind_int64(stmt, 6, compression_to_i64(batches[i].compression))
+        let r7 = TursoC.sqlite3_bind_int64(stmt, 7, batches[i].raw_len.to_i64())
+        let r8 = TursoC.sqlite3_bind_blob(stmt, 8, payload_view, payload_view.len().to_i32(), SQLITE_STATIC)
+        let r9 = TursoC.sqlite3_bind_blob(stmt, 9, filter_view, filter_view.len().to_i32(), SQLITE_STATIC)
         if r1 != SQLITE_OK || r2 != SQLITE_OK || r3 != SQLITE_OK || r4 != SQLITE_OK || r5 != SQLITE_OK || r6 != SQLITE_OK || r7 != SQLITE_OK || r8 != SQLITE_OK || r9 != SQLITE_OK {
             fail crimson.core.Error.storage("TursoDB bind failed during batch insert")
         }
@@ -253,8 +268,20 @@ pub fn ffi_write_batches(db: u64, batches: [crimson.db.TelemetryBatch]) -> crims
             deduplicated += 1
         }
     }
+    let _ = TursoC.sqlite3_reset(stmt)
     ffi_exec(db, "COMMIT")?
     crimson.db.WriteOutcome { inserted: inserted, deduplicated: deduplicated }
+}
+
+pub fn ffi_write_batches(db: u64, batches: [crimson.db.TelemetryBatch]) -> crimson.db.WriteOutcome needs { TursoC } fails { crimson.core.Error } {
+    if batches.is_empty() {
+        return crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
+    }
+    let stmt = ffi_prepare_insert_batch(db)?
+    defer {
+        ffi_finalize_stmt(stmt)
+    }
+    ffi_write_batches_stmt(db, stmt, batches)?
 }
 
 pub fn ffi_load_batch_payloads(db: u64, limit: u64) -> Vec<Vec<u8>> needs { TursoC, std.Unsafe } fails { crimson.core.Error } {

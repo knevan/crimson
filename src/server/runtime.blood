@@ -1,8 +1,14 @@
 namespace crimson.server
 
 pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 250
-pub const DEFAULT_FLUSH_BATCH_SIZE: u64 = 64
-pub const DEFAULT_FLUSH_QUEUE_CAP: u64 = 1024
+pub const DEFAULT_FLUSH_BATCH_SIZE: u64 = 128
+pub const DEFAULT_FLUSH_QUEUE_CAP: u64 = 2048
+
+priv const SHARD_READ_BYTES: u64 = 16_384
+priv const SHARD_READS_PER_TURN: u64 = 16
+priv const SHARD_INBOX_CAP: u64 = 256
+priv const ACCEPTOR_LISTENER_TOKEN: u64 = 1
+priv const SHARD_TOKEN_BASE: u64 = 2
 
 /// Live runtime options shared by `crimson serve` and `crimson web`.
 pub struct ServerOptions {
@@ -16,6 +22,7 @@ pub struct ServerOptions {
     pub max_connections: u64
     pub flush_interval_ms: u64 = DEFAULT_FLUSH_INTERVAL_MS
     pub flush_batch_size: u64 = DEFAULT_FLUSH_BATCH_SIZE
+    pub shards: u64 = 0
 }
 
 pub fn ServerOptions.default_serve() -> ServerOptions {
@@ -97,6 +104,7 @@ pub linear struct CrimsonHandler {
     pub flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>
     pub flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>
     pub flush_errors: std.sync.Shared<std.sync.Atomic<u64>>
+    pub node_id: str
 }
 
 pub fn CrimsonHandler.new(
@@ -108,6 +116,7 @@ pub fn CrimsonHandler.new(
     move flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     move flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
     initial_batches: u64,
+    node_id: str,
 ) -> CrimsonHandler {
     let auth = crimson.pipeline.IngestAuthConfig.from_secret(
         options.ingest_token.clone(),
@@ -150,6 +159,7 @@ pub fn CrimsonHandler.new(
         flushed_batches: flushed_batches
         flushed_bytes: flushed_bytes
         flush_errors: flush_errors
+        node_id: node_id.clone()
     }
 }
 
@@ -174,6 +184,7 @@ pub fn CrimsonHandler.release(move h: CrimsonHandler) {
         today: _,
         turso_version: _,
         turso_journal_mode: _,
+        node_id: _,
     } = h
     std.sync.Sink.release(move tx)
     std.sync.Shared.release_atomic(move flushed_batches)
@@ -185,8 +196,10 @@ priv fn load_shared_u64(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
     std.sync.Shared.with(s) { a => a.load(.Acquire) }
 }
 
-priv fn store_shared_u64(s: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
-    std.sync.Shared.with(s) { a => a.store(val, .Release) }
+priv fn add_shared_u64(s: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
+    if delta > 0 {
+        std.sync.Shared.with(s) { a => let _ = a.fetch_add(delta, .AcqRel) }
+    }
 }
 
 priv fn is_ingest_path(path: str) -> bool {
@@ -272,7 +285,7 @@ priv fn persist_batch(
     let comp = crimson.db.compress_adaptive(payload, mut h.comp_scratch)
     let batch = crimson.db.TelemetryBatch {
         id: crimson.db.BatchId {
-            node_instance_id: "local"
+            node_instance_id: h.node_id.clone()
             batch_seq: crimson.core.BatchSeq { value: seq }
         }
         day: h.today
@@ -284,7 +297,7 @@ priv fn persist_batch(
         rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: seq * 1000 })
         trace_filter_bytes: []
     }
-    if h.tx.try_send(batch).is_err() {
+    if h.tx.try_send(move batch).is_err() {
         h.stats.flush_dropped += 1
     }
 }
@@ -301,27 +314,27 @@ impl http.Handler for CrimsonHandler {
         let method = http.method_name(head.method)
         if method == "POST" && is_ingest_path(path) {
             if h.read_only {
-                let body = "{\"error\":\"server is in read-only mode\"}"
-                http.write_bytes_response(mut tx, 405, "application/json", std.bytes.of_str(body).view_of(), date, true)
+                http.write_bytes_response(mut tx, 405, "application/json", b"{\"error\":\"server is in read-only mode\"}", date, true)
                 return false
             }
-            let auth_hdr: Option<str> = match try http.header(rx, head, "authorization") {
-                .Ok(sp) => {
-                    let s_off = sp.off.to_u64()
-                    let s_len = sp.len.to_u64()
-                    match try std.text.from_utf8_slice(rx[s_off..(s_off + s_len)]) {
-                        .Ok(v) => .Some(v)
-                        .Err(_) => .None
+            if h.auth.expected_key_sha256.is_some() {
+                let auth_hdr: Option<str> = match try http.header(rx, head, "authorization") {
+                    .Ok(sp) => {
+                        let s_off = sp.off.to_u64()
+                        let s_len = sp.len.to_u64()
+                        match try std.text.from_utf8_slice(rx[s_off..(s_off + s_len)]) {
+                            .Ok(v) => .Some(v)
+                            .Err(_) => .None
+                        }
                     }
+                    .Err(_) => .None
                 }
-                .Err(_) => .None
-            }
-            let auth_res = try crimson.pipeline.verify_ingest_auth(h.auth, auth_hdr)
-            if auth_res.is_err() {
-                h.stats.rejected_401 += 1
-                let body = "{\"error\":\"unauthorized\"}"
-                http.write_bytes_response(mut tx, 401, "application/json", std.bytes.of_str(body).view_of(), date, true)
-                return false
+                let auth_res = try crimson.pipeline.verify_ingest_auth(h.auth, auth_hdr)
+                if auth_res.is_err() {
+                    h.stats.rejected_401 += 1
+                    http.write_bytes_response(mut tx, 401, "application/json", b"{\"error\":\"unauthorized\"}", date, true)
+                    return false
+                }
             }
         }
         true
@@ -357,13 +370,14 @@ impl http.Handler for CrimsonHandler {
                     persist_batch(mut h, sig, scrubbed)
                 }
                 h.stats.otlp_accepted += 1
-                http.write_bytes_response(mut tx, 200, "application/json", std.bytes.of_str("{}").view_of(), date, close)
+                http.write_bytes_response(mut tx, 200, "application/json", b"{}", date, close)
             } else {
                 if reply.status == 413 { h.stats.rejected_413 += 1 }
                 else if reply.status == 415 { h.stats.rejected_415 += 1 }
                 else { h.stats.rejected_400 += 1 }
                 let msg = "{\"error\":\"rejected\",\"status\":${std.text.show(reply.status)}}"
-                http.write_bytes_response(mut tx, reply.status, "application/json", std.bytes.of_str(msg).view_of(), date, close)
+                let msg_bytes: [u8] = msg
+                http.write_bytes_response(mut tx, reply.status, "application/json", msg_bytes, date, close)
             }
             return
         }
@@ -377,7 +391,7 @@ impl http.Handler for CrimsonHandler {
                 }
                 .Err(_) => {
                     h.stats.rejected_400 += 1
-                    http.write_bytes_response(mut tx, 400, "application/json", std.bytes.of_str("{\"error\":\"invalid prometheus write\"}").view_of(), date, close)
+                    http.write_bytes_response(mut tx, 400, "application/json", b"{\"error\":\"invalid prometheus write\"}", date, close)
                 }
             }
             return
@@ -394,7 +408,7 @@ impl http.Handler for CrimsonHandler {
                     }
                     .Err(_) => {
                         h.stats.rejected_400 += 1
-                        http.write_bytes_response(mut tx, 400, "application/json", std.bytes.of_str("{\"error\":\"invalid loki proto\"}").view_of(), date, close)
+                        http.write_bytes_response(mut tx, 400, "application/json", b"{\"error\":\"invalid loki proto\"}", date, close)
                     }
                 }
             } else {
@@ -412,7 +426,7 @@ impl http.Handler for CrimsonHandler {
                     }
                     .Err(_) => {
                         h.stats.rejected_400 += 1
-                        http.write_bytes_response(mut tx, 400, "application/json", std.bytes.of_str("{\"error\":\"invalid loki json\"}").view_of(), date, close)
+                        http.write_bytes_response(mut tx, 400, "application/json", b"{\"error\":\"invalid loki json\"}", date, close)
                     }
                 }
             }
@@ -421,42 +435,48 @@ impl http.Handler for CrimsonHandler {
 
         if method == "GET" && (path == "/api/status" || path == "/api/health") {
             let body_json = status_json(h)
-            http.write_bytes_response(mut tx, 200, "application/json", std.bytes.of_str(body_json).view_of(), date, close)
+            let body_bytes: [u8] = body_json
+            http.write_bytes_response(mut tx, 200, "application/json", body_bytes, date, close)
             return
         }
 
         if method == "GET" && path == "/status" {
             let html = "<!doctype html><html><body><h1>Crimson Status</h1><pre>${status_json(h)}</pre></body></html>"
-            http.write_bytes_response(mut tx, 200, "text/html; charset=utf-8", std.bytes.of_str(html).view_of(), date, close)
+            let html_bytes: [u8] = html
+            http.write_bytes_response(mut tx, 200, "text/html; charset=utf-8", html_bytes, date, close)
             return
         }
 
         if method == "GET" && path == "/openapi.json" {
             let spec = openapi_spec_json()
-            http.write_bytes_response(mut tx, 200, "application/json", std.bytes.of_str(spec).view_of(), date, close)
+            let spec_bytes: [u8] = spec
+            http.write_bytes_response(mut tx, 200, "application/json", spec_bytes, date, close)
             return
         }
 
         if method == "GET" && path == "/api/patterns" {
             let body_json = patterns_json(h)
-            http.write_bytes_response(mut tx, 200, "application/json", std.bytes.of_str(body_json).view_of(), date, close)
+            let body_bytes: [u8] = body_json
+            http.write_bytes_response(mut tx, 200, "application/json", body_bytes, date, close)
             return
         }
 
         if method == "GET" && path == "/api/v1/query" {
             let total_batches = load_shared_u64(h.flushed_batches)
             let vec_json = format_prom_vector_json("crimson_batches_persisted", total_batches.to_f64(), 1700000000.0)
-            http.write_bytes_response(mut tx, 200, "application/json", std.bytes.of_str(vec_json).view_of(), date, close)
+            let vec_bytes: [u8] = vec_json
+            http.write_bytes_response(mut tx, 200, "application/json", vec_bytes, date, close)
             return
         }
 
         if method == "GET" && path == "/api/stream" {
             let sse = format_sse_event("status", .Some(std.text.show(h.stats.next_seq)), status_json(h))
-            http.write_bytes_response(mut tx, 200, "text/event-stream", std.bytes.of_str(sse).view_of(), date, true)
+            let sse_bytes: [u8] = sse
+            http.write_bytes_response(mut tx, 200, "text/event-stream", sse_bytes, date, true)
             return
         }
 
-        http.write_bytes_response(mut tx, 404, "application/json", std.bytes.of_str("{\"error\":\"not found\"}").view_of(), date, close)
+        http.write_bytes_response(mut tx, 404, "application/json", b"{\"error\":\"not found\"}", date, close)
     }
 }
 
@@ -490,22 +510,34 @@ priv fn flush_pending_to_turso(
     flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { crimson.db.turso.TursoC } {
-    if pending.is_empty() {
+    let pending_len = pending.len()
+    if pending_len == 0 {
         return
+    }
+    let payload_bytes: u64 = 0
+    for i in 0..pending_len {
+        payload_bytes += pending[i].payload.len()
     }
     let write_res = try turso.write_batches(pending.view_of())
     pending.clear()
-    if write_res.is_err() {
-        std.sync.Shared.with(flush_errors) { a => let _ = a.fetch_add(1, .AcqRel) }
-        return
-    }
-    match try turso.batch_count() {
-        .Ok(c) => store_shared_u64(flushed_batches, c)
-        .Err(_) => {}
-    }
-    match try turso.total_bytes() {
-        .Ok(b) => store_shared_u64(flushed_bytes, b)
-        .Err(_) => {}
+    match write_res {
+        .Ok(outcome) => {
+            add_shared_u64(flushed_batches, outcome.inserted)
+            if outcome.inserted == pending_len {
+                add_shared_u64(flushed_bytes, payload_bytes)
+            } else if outcome.inserted > 0 {
+                // Rare partial-dedupe path: reconcile exact bytes from TursoDB.
+                match try turso.total_bytes() {
+                    .Ok(exact_b) => {
+                        std.sync.Shared.with(flushed_bytes) { a => a.store(exact_b, .Release) }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        .Err(_) => {
+            add_shared_u64(flush_errors, 1)
+        }
     }
 }
 
@@ -539,33 +571,716 @@ priv fn run_periodic_flusher(
             interval_ms - elapsed_ms
         }
         let recv_res = ch.recv_timeout(wait_ms * 1_000_000)
-        if recv_res is .Err(err) {
-            match err {
-                .Timeout => {
-                    if !pending.is_empty() {
+        match move recv_res {
+            .Err(err) => {
+                match err {
+                    .Timeout => {
+                        if !pending.is_empty() {
+                            flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                            last_flush_ms = std.sys.Clock.now() / 1_000_000
+                        }
+                    }
+                    .Closed => {
+                        let _ = ch.drain(mut pending)
                         flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
-                        last_flush_ms = std.sys.Clock.now() / 1_000_000
+                        break
                     }
                 }
-                .Closed => {
-                    let _ = ch.drain(mut pending)
+            }
+            .Ok(first) => {
+                if pending.is_empty() {
+                    last_flush_ms = std.sys.Clock.now() / 1_000_000
+                }
+                pending.push(move first)
+                let _ = ch.drain(mut pending)
+                let after_ms = std.sys.Clock.now() / 1_000_000
+                let after_elapsed = if after_ms >= last_flush_ms { after_ms - last_flush_ms } else { 0 }
+                if pending.len() >= max_batch || after_elapsed >= interval_ms {
                     flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                    last_flush_ms = after_ms
+                }
+            }
+        }
+    }
+}
+
+priv fn shard_flow(got: Result<u64, std.sys.IoError>) -> http.Flow {
+    match got {
+        .Ok(n) => if n == 0 { .Ended } else { .Moved { n } }
+        .Err(e) => if e.kind is .WouldBlock || http.errno_of(e) == std.os.EINTR { .Blocked } else { .Failed }
+    }
+}
+
+priv fn shard_read_some(raw_fd: i32, mut rx: std.bytes.Bytes) -> http.Flow needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(move f) }
+    shard_flow(try std.sys.Net.recv_upto(f, mut rx, SHARD_READ_BYTES))
+}
+
+priv fn shard_write_some(raw_fd: i32, tx: std.bytes.Bytes, from: u64) -> http.Flow needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(move f) }
+    shard_flow(try std.sys.Net.send_from(f, tx, from))
+}
+
+priv fn shard_shut_write(raw_fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.shutdown_write(f) ?? ()
+}
+
+priv fn shard_close_fd(raw_fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move std.os.from_raw(raw_fd))
+}
+
+priv struct InboxSlot {
+    priv fd: Option<i32>
+    priv conn: http.Conn
+    priv watched: http.Interest
+    priv shut: bool
+}
+
+priv linear struct InboxShardSpec {
+    priv poll: std.sys.Poller
+    priv inbox: std.sync.Channel<i32>
+    priv handler: CrimsonHandler
+    priv cfg: http.Config
+    priv max_conns: u64
+}
+
+priv fn release_inbox_spec(move spec: InboxShardSpec) needs { std.sys.Net, std.sys.Poll } {
+    let InboxShardSpec { poll, inbox, handler, cfg: _, max_conns: _ } = move spec
+    let leftovers = std.sync.Channel.into_vec<i32>(move inbox)
+    for i in 0..leftovers.len() {
+        shard_close_fd(leftovers[i])
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    handler.release()
+}
+
+priv fn close_inbox_slot(
+    mut poll: std.sys.Poller,
+    mut slots: Vec<InboxSlot>,
+    mut timers: http.TimerWheel,
+    mut closed: Vec<u64>,
+    mut open: u64,
+    slot_idx: u64,
+    cfg: http.Config,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(raw_fd) = slots[slot_idx].fd else { return }
+    std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
+    shard_close_fd(raw_fd)
+    slots[slot_idx] = InboxSlot {
+        fd: .None
+        conn: http.Conn.open(cfg, 0)
+        watched: .Nothing
+        shut: true
+    }
+    timers.set(slot_idx, .None)
+    closed.push(slot_idx)
+    if open > 0 {
+        open -= 1
+    }
+}
+
+priv fn settle_inbox_slot(
+    mut poll: std.sys.Poller,
+    mut slots: Vec<InboxSlot>,
+    mut timers: http.TimerWheel,
+    mut closed: Vec<u64>,
+    mut open: u64,
+    slot_idx: u64,
+    cfg: http.Config,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(raw_fd) = slots[slot_idx].fd else { return }
+    let phase = slots[slot_idx].conn.phase()
+    if phase is .Closed {
+        close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+        return
+    }
+    if phase is .Closing { .. } && !slots[slot_idx].shut {
+        slots[slot_idx].shut = true
+        shard_shut_write(raw_fd)
+    }
+    let want = http.interest(slots[slot_idx].conn)
+    if want != slots[slot_idx].watched {
+        let bits = std.sys.Interest.of(if want is .Write { .Writable } else { .Readable })
+        let tok = std.sys.Token { raw: SHARD_TOKEN_BASE + slot_idx }
+        let is_first = slots[slot_idx].watched is .Nothing
+        let ok = try {
+            if is_first {
+                std.sys.Poll.register(mut poll, raw_fd, tok, bits)?
+            } else {
+                std.sys.Poll.modify(mut poll, raw_fd, tok, bits)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok {
+            close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+            return
+        }
+        slots[slot_idx].watched = want
+    }
+    timers.set(slot_idx, phase.deadline())
+}
+
+priv fn drive_inbox_slot(
+    mut slots: Vec<InboxSlot>,
+    slot_idx: u64,
+    mut handler: CrimsonHandler,
+    cfg: http.Config,
+    now: http.Now,
+) needs { std.sys.Net } {
+    let .Some(raw_fd) = slots[slot_idx].fd else { return }
+    let reads: u64 = 0
+    loop {
+        match http.interest(slots[slot_idx].conn) {
+            .Nothing => break
+            .Read => {
+                if reads >= SHARD_READS_PER_TURN {
+                    break
+                }
+                reads += 1
+                match shard_read_some(raw_fd, mut slots[slot_idx].conn.rx) {
+                    .Moved { .. } => {
+                        if slots[slot_idx].conn.phase() is .Closing { .. } {
+                            slots[slot_idx].conn.rx.clear()
+                        } else {
+                            http.received_with<CrimsonHandler>(mut slots[slot_idx].conn, mut handler, cfg, now)
+                        }
+                    }
+                    .Blocked => break
+                    .Ended | .Failed => {
+                        slots[slot_idx].conn.hung_up()
+                        break
+                    }
+                }
+            }
+            .Write => {
+                match shard_write_some(raw_fd, slots[slot_idx].conn.tx, slots[slot_idx].conn.sent) {
+                    .Moved { n } => {
+                        http.wrote(mut slots[slot_idx].conn, n, cfg, now.ms)
+                        if slots[slot_idx].conn.phase() is .Reading { .. } && slots[slot_idx].conn.owed() {
+                            http.received_with<CrimsonHandler>(mut slots[slot_idx].conn, mut handler, cfg, now)
+                        }
+                    }
+                    .Blocked => break
+                    .Ended | .Failed => {
+                        slots[slot_idx].conn.hung_up()
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Independent per-core HTTP worker shard consuming round-robin accepted connections from `inbox`.
+/// Scales linearly across cores on OSes without `SO_REUSEPORT` (e.g. Windows) with 16 KiB socket reads
+/// and zero shared handler locks.
+priv fn run_inbox_shard_loop(
+    move spec: InboxShardSpec,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let InboxShardSpec { poll, inbox, handler, cfg, max_conns } = move spec
+    let slots: Vec<InboxSlot> = Vec.with_capacity<InboxSlot>(32)
+    let free: Vec<u64> = Vec.new<u64>()
+    let closed: Vec<u64> = Vec.new<u64>()
+    let timers = http.TimerWheel.new()
+    let date = http.DateCache.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
+    let open: u64 = 0
+
+    defer {
+        for i in 0..slots.len() {
+            if slots[i].fd is .Some(raw_fd) {
+                std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
+                shard_close_fd(raw_fd)
+            }
+        }
+        let leftovers = std.sync.Channel.into_vec<i32>(move inbox)
+        for i in 0..leftovers.len() {
+            shard_close_fd(leftovers[i])
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+        handler.release()
+    }
+
+    loop {
+        if stop_flag.load(.Acquire) {
+            break
+        }
+        let now = date.now()
+        let wait_ns: u64 = match timers.next_cached() {
+            .Some(due) => {
+                if due <= now.ms {
+                    0u64
+                } else {
+                    std.num.min<u64>((due - now.ms) * 1_000_000, 50_000_000)
+                }
+            }
+            .None => 50_000_000u64
+        }
+        ready.clear()
+        let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))
+        if wait_res.is_err() {
+            if stop_flag.load(.Acquire) {
+                break
+            }
+            continue
+        }
+        now = date.now()
+
+        // Drain newly accepted connections handed to this shard by the acceptor.
+        loop {
+            match inbox.try_recv() {
+                .Ok(raw_fd) => {
+                    if open >= max_conns {
+                        shard_close_fd(raw_fd)
+                        continue
+                    }
+                    let slot_idx = free.pop() catch { NotFound => slots.len() }
+                    let entry = InboxSlot {
+                        fd: .Some(raw_fd)
+                        conn: http.Conn.open(cfg, now.ms)
+                        watched: .Nothing
+                        shut: false
+                    }
+                    if slot_idx == slots.len() {
+                        slots.push(move entry)
+                    } else {
+                        slots[slot_idx] = move entry
+                    }
+                    open += 1
+                    settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+                }
+                .Err(_) => break
+            }
+        }
+
+        // Process ready sockets for this shard.
+        for ev_i in 0..ready.len() {
+            let tok = ready[ev_i].token.raw
+            if tok >= SHARD_TOKEN_BASE {
+                let slot_idx = tok - SHARD_TOKEN_BASE
+                if slot_idx < slots.len() && slots[slot_idx].fd is .Some(_) {
+                    if ready[ev_i].error {
+                        slots[slot_idx].conn.hung_up()
+                    } else {
+                        drive_inbox_slot(mut slots, slot_idx, mut handler, cfg, now)
+                    }
+                    settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+                }
+            }
+        }
+
+        // Process expired connection timers.
+        loop {
+            let .Some(slot_idx) = timers.pop_due(now.ms) else { break }
+            if slot_idx < slots.len() && slots[slot_idx].fd is .Some(_) {
+                http.tick(mut slots[slot_idx].conn, cfg, now)
+                drive_inbox_slot(mut slots, slot_idx, mut handler, cfg, now)
+                settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+            }
+        }
+
+        for ci in 0..closed.len() {
+            free.push(closed[ci])
+        }
+        closed.clear()
+    }
+}
+
+priv fn spawn_inbox_workers(
+    remaining: u64,
+    specs: std.sync.Channel<InboxShardSpec>,
+    stop_flag: std.sync.Atomic<bool>,
+    acceptor_fd: i32,
+    inboxes: Vec<std.sync.Sink<i32>>,
+    wakers: Vec<std.sys.Waker>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    if remaining == 0 {
+        run_acceptor_loop(acceptor_fd, inboxes, wakers, stop_flag)?
+        return
+    }
+    scope {
+        let worker = fork {
+            if specs.try_recv() is .Ok(spec) {
+                run_inbox_shard_loop(move spec, stop_flag)
+            }
+        }
+        let acc_res = try spawn_inbox_workers(remaining - 1, specs, stop_flag, acceptor_fd, inboxes, wakers)
+        stop_flag.store(true, .Release)
+        for wi in 0..wakers.len() {
+            wakers[wi].wake()
+        }
+        worker.join_ok()
+        acc_res?
+    }
+}
+
+priv fn run_acceptor_loop(
+    listener_raw: i32,
+    inboxes: Vec<std.sync.Sink<i32>>,
+    wakers: Vec<std.sys.Waker>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer {
+        std.sys.Poll.deregister(mut poll, listener_raw) ?? ()
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+    std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: ACCEPTOR_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    let sig_opt: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([.Int, .Term]) {
+        .Ok(w) => .Some(w)
+        .Err(_) => .None
+    }
+    defer {
+        match move sig_opt {
+            .Some(w) => { let _ = try std.sys.SignalWatcher.close(move w) }
+            .None => {}
+        }
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+    let shard_count = inboxes.len()
+    let rr: u64 = 0
+
+    loop {
+        if stop_flag.load(.Acquire) {
+            break
+        }
+        if sig_opt is .Some(w) {
+            match try std.sys.Signals.try_recv(w) {
+                .Ok(.Some(_)) => {
+                    stop_flag.store(true, .Release)
+                    break
+                }
+                _ => {}
+            }
+        }
+        ready.clear()
+        match try std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000)) {
+            .Ok(_) => {}
+            .Err(_) => {
+                if stop_flag.load(.Acquire) {
                     break
                 }
             }
-        } else if recv_res is .Ok(first) {
-            if pending.is_empty() {
-                last_flush_ms = std.sys.Clock.now() / 1_000_000
-            }
-            pending.push(first.clone())
-            let _ = ch.drain(mut pending)
-            let after_ms = std.sys.Clock.now() / 1_000_000
-            let after_elapsed = if after_ms >= last_flush_ms { after_ms - last_flush_ms } else { 0 }
-            if pending.len() >= max_batch || after_elapsed >= interval_ms {
-                flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
-                last_flush_ms = after_ms
+        }
+        if stop_flag.load(.Acquire) {
+            break
+        }
+        // Drain all pending connections on the listening socket and distribute round-robin.
+        let listener_fd = std.os.from_raw(listener_raw)
+        let accepted_any = true
+        while accepted_any {
+            match try std.sys.Net.accept_nonblocking(listener_fd) {
+                .Ok(conn_fd) => {
+                    let raw = std.os.into_raw(move conn_fd)
+                    let delivered = for attempt in 0..shard_count {
+                        let target = (rr + attempt) % shard_count
+                        if inboxes[target].try_send(raw).is_ok() {
+                            wakers[target].wake()
+                            rr = (target + 1) % shard_count
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !delivered {
+                        shard_close_fd(raw)
+                    }
+                }
+                .Err(_) => {
+                    accepted_any = false
+                }
             }
         }
+        let _ = std.os.into_raw(move listener_fd)
+    }
+    stop_flag.store(true, .Release)
+    for wi in 0..wakers.len() {
+        wakers[wi].wake()
+    }
+}
+
+priv linear struct ReuseportShardSpec {
+    priv listener_raw: i32
+    priv reactor: http.Reactor
+    priv handler: CrimsonHandler
+}
+
+priv fn release_reuseport_spec(move spec: ReuseportShardSpec) needs { std.sys.Net, std.sys.Poll } {
+    let ReuseportShardSpec { listener_raw, reactor, handler } = move spec
+    let t = http.SocketTransport { listener: listener_raw }
+    reactor.close_sockets(t)
+    handler.release()
+}
+
+priv fn run_reuseport_shard(
+    move spec: ReuseportShardSpec,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ReuseportShardSpec { listener_raw, reactor, handler } = move spec
+    let t = http.SocketTransport { listener: listener_raw }
+    defer {
+        reactor.close_sockets(t)
+        handler.release()
+    }
+    let date = http.DateCache.new()
+    let wait_ms = std.sys.Clock.now() / 1_000_000
+    while !stop_flag.load(.Acquire) {
+        if (try reactor.wait_capped(wait_ms, 50)).is_err() {
+            stop_flag.store(true, .Release)
+            break
+        }
+        if stop_flag.load(.Acquire) {
+            break
+        }
+        let now = date.now()
+        if (try reactor.dispatch_with_sockets<CrimsonHandler>(t, mut handler, now)).is_err() {
+            stop_flag.store(true, .Release)
+            break
+        }
+        wait_ms = now.ms
+    }
+}
+
+priv fn spawn_reuseport_workers(
+    remaining: u64,
+    specs: std.sync.Channel<ReuseportShardSpec>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if remaining == 0 {
+        if specs.try_recv() is .Ok(spec) {
+            run_reuseport_shard(move spec, stop_flag)
+        }
+        return
+    }
+    scope {
+        let job = fork {
+            if specs.try_recv() is .Ok(spec) {
+                run_reuseport_shard(move spec, stop_flag)
+            }
+        }
+        spawn_reuseport_workers(remaining - 1, specs, stop_flag)
+        stop_flag.store(true, .Release)
+        job.join_ok()
+    }
+}
+
+priv fn run_http_listener_loop(
+    addr: u32,
+    srv_port: u16,
+    desired_shards: u64,
+    srv_max_body: u64,
+    srv_max_conns: u64,
+    prebuilt: std.sync.Channel<CrimsonHandler>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { crimson.core.Error } {
+    let http_cfg = http.Config {
+        max_body: srv_max_body
+        idle_ms: 60000
+        read_progress_ms: 15000
+        write_ms: 30000
+    }
+    let per_shard_conns = std.num.max<u64>(16, (srv_max_conns + desired_shards - 1) / desired_shards)
+
+    if desired_shards <= 1 {
+        let handler = prebuilt.recv() catch {
+            std.sync.ChannelClosed => fail crimson.core.Error.transport("missing prebuilt HTTP handler")
+        }
+        defer {
+            handler.release()
+        }
+        let listener = http.listen_on(addr, srv_port) catch {
+            e => fail crimson.core.Error.transport("failed to bind port ${std.text.show(srv_port)}: ${std.text.show(e)}")
+        }
+        defer {
+            let _ = try std.sys.Fs.close(move listener)
+        }
+        let serve_res = match try std.sys.Signals.open([.Int, .Term]) {
+            .Ok(watcher) => {
+                defer {
+                    let _ = try std.sys.SignalWatcher.close(move watcher)
+                }
+                let so = http.ServeOptions {
+                    addr: addr
+                    config: http_cfg
+                    max_conns: srv_max_conns
+                    tick_ms: .None
+                    drain_ms: 2000
+                }
+                try http.serve_on_signals_handler_plain(listener, mut handler, watcher, so)
+            }
+            .Err(_) => {
+                try http.serve_handler(listener, mut handler, http_cfg, srv_max_conns)
+            }
+        }
+        if serve_res is .Err(e) {
+            fail crimson.core.Error.transport("HTTP server error: ${std.text.show(e)}")
+        }
+        return
+    }
+
+    // Prefer kernel SO_REUSEPORT sharding (Linux/macOS) when supported.
+    let sharded_opt: Option<http.ListenerShards> = match try http.listen_shards(addr, srv_port, desired_shards) {
+        .Ok(ls) => .Some(ls)
+        .Err(_) => .None
+    }
+    if move sharded_opt is .Some(ls) {
+        defer {
+            ls.close()
+        }
+        let borrowed = ls.borrowed()
+        let specs = std.sync.Channel.new<ReuseportShardSpec>(desired_shards)
+        let wakers: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+        let built: u64 = 0
+        for i in 0..borrowed.len() {
+            let h = prebuilt.recv() catch {
+                std.sync.ChannelClosed => {
+                    stop_flag.store(true, .Release)
+                    break
+                }
+            }
+            let lraw = borrowed[i].raw_fd()
+            let r = http.Reactor.open(http_cfg, lraw, per_shard_conns) catch {
+                e => {
+                    h.release()
+                    std.sync.Channel.close_drain(move specs) { move sp => release_reuseport_spec(move sp) }
+                    for w in move wakers { w.release() }
+                    fail crimson.core.Error.transport("failed to open HTTP shard reactor: ${std.text.show(e)}")
+                }
+            }
+            if (try r.waker()) is .Ok(wk) {
+                wakers.push_linear(move wk)
+            }
+            let sp = ReuseportShardSpec { listener_raw: lraw, reactor: move r, handler: move h }
+            match specs.try_send(move sp) {
+                .Ok(()) => { built += 1 }
+                .Err(.Full { item }) => release_reuseport_spec(move item)
+                .Err(.Closed { item }) => release_reuseport_spec(move item)
+            }
+        }
+        if built > 0 {
+            scope {
+                let sig_task = fork {
+                    match try std.sys.Signals.open([.Int, .Term]) {
+                        .Ok(watcher) => {
+                            defer {
+                                let _ = try std.sys.SignalWatcher.close(move watcher)
+                            }
+                            loop {
+                                if stop_flag.load(.Acquire) {
+                                    break
+                                }
+                                match try std.sys.Signals.wait(watcher, .Some(50_000_000)) {
+                                    .Ok(.Some(_)) => {
+                                        stop_flag.store(true, .Release)
+                                        break
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                spawn_reuseport_workers(built - 1, specs, stop_flag)
+                stop_flag.store(true, .Release)
+                sig_task.join_ok()
+            }
+        }
+        std.sync.Channel.close_drain(move specs) { move sp => release_reuseport_spec(move sp) }
+        for w in move wakers {
+            w.wake()
+            w.release()
+        }
+        return
+    }
+
+    // Portable multi-core fallback (Windows / platforms without SO_REUSEPORT):
+    // single non-blocking acceptor distributing connections round-robin to N independent shard workers.
+    let listener = http.listen_on(addr, srv_port) catch {
+        e => fail crimson.core.Error.transport("failed to bind port ${std.text.show(srv_port)}: ${std.text.show(e)}")
+    }
+    defer {
+        let _ = try std.sys.Fs.close(move listener)
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        e => fail crimson.core.Error.transport("failed to set non-blocking listener: ${std.text.show(e)}")
+    }
+
+    let specs = std.sync.Channel.new<InboxShardSpec>(desired_shards)
+    let inboxes: Vec<std.sync.Sink<i32>> = Vec.new_linear<std.sync.Sink<i32>>()
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    let built: u64 = 0
+
+    for _i in 0..desired_shards {
+        let h = prebuilt.recv() catch {
+            std.sync.ChannelClosed => break
+        }
+        let poll = std.sys.Poll.open() catch {
+            e => {
+                h.release()
+                std.sync.Channel.close_drain(move specs) { move sp => release_inbox_spec(move sp) }
+                for sx in move inboxes { std.sync.Sink.release(move sx) }
+                for wk in move wakers { wk.release() }
+                fail crimson.core.Error.transport("failed to open shard poller: ${std.text.show(e)}")
+            }
+        }
+        let wake = poll.waker(std.sys.WAKE_TOKEN) catch {
+            e => {
+                std.sys.Poll.close(mut poll) ?? ()
+                h.release()
+                std.sync.Channel.close_drain(move specs) { move sp => release_inbox_spec(move sp) }
+                for sx in move inboxes { std.sync.Sink.release(move sx) }
+                for wk in move wakers { wk.release() }
+                fail crimson.core.Error.transport("failed to open shard waker: ${std.text.show(e)}")
+            }
+        }
+        let inbox = std.sync.Channel.new<i32>(SHARD_INBOX_CAP)
+        let sink = inbox.sink()
+        let spec = InboxShardSpec {
+            poll: move poll
+            inbox: move inbox
+            handler: move h
+            cfg: http_cfg
+            max_conns: per_shard_conns
+        }
+        match specs.try_send(move spec) {
+            .Ok(()) => {
+                inboxes.push_linear(move sink)
+                wakers.push_linear(move wake)
+                built += 1
+            }
+            .Err(.Full { item }) => {
+                release_inbox_spec(move item)
+                std.sync.Sink.release(move sink)
+                wake.release()
+            }
+            .Err(.Closed { item }) => {
+                release_inbox_spec(move item)
+                std.sync.Sink.release(move sink)
+                wake.release()
+            }
+        }
+    }
+
+    let listener_raw = listener.borrow().raw_fd()
+    let acc_res = try spawn_inbox_workers(built, specs, stop_flag, listener_raw, inboxes, wakers)
+    std.sync.Channel.close_drain(move specs) { move sp => release_inbox_spec(move sp) }
+    for sx in move inboxes {
+        std.sync.Sink.release(move sx)
+    }
+    for wk in move wakers {
+        wk.wake()
+        wk.release()
+    }
+    if acc_res is .Err(e) {
+        fail crimson.core.Error.transport("HTTP acceptor-sharded server error: ${std.text.show(e)}")
     }
 }
 
@@ -601,72 +1316,60 @@ pub fn run_http_server(
     }
 
     let addr = parse_ipv4_host_u32(options.host)?
+    let auto_shards = std.num.clamp(std.tasks.Tasks.width(), 1u64, 16u64)
+    let desired_shards = if options.shards == 0 { auto_shards } else { std.num.clamp(options.shards, 1u64, 16u64) }
     let mode_label = if options.read_only { "web" } else { "serve" }
     let _ = try std.sys.Stdio.write_out(
-        "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: turso ${turso_mode}, db_batches: ${std.text.show(turso_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)})\n"
+        "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: turso ${turso_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(turso_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)})\n"
     )
 
     let ch = std.sync.Channel.new<crimson.db.TelemetryBatch>(DEFAULT_FLUSH_QUEUE_CAP)
     let flushed_batches = std.sync.Shared.new_atomic<u64>(turso_batches)
     let flushed_bytes = std.sync.Shared.new_atomic<u64>(turso_bytes)
     let flush_errors = std.sync.Shared.new_atomic<u64>(0)
-    let srv_opts = options.clone()
-    let srv_ver = turso_ver.clone()
-    let srv_mode = turso_mode.clone()
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let srv_port = options.port
+    let srv_max_body = options.max_body_bytes
+    let srv_max_conns = options.max_connections
+
+    // Prebuild shard handlers on the caller thread so no `fork` captures `ServerOptions` or `str`.
+    let prebuilt = std.sync.Channel.new<CrimsonHandler>(desired_shards + 1)
+    for sid in 0..desired_shards {
+        let stx = ch.sink()
+        let sfb = flushed_batches.share()
+        let sfby = flushed_bytes.share()
+        let sfe = flush_errors.share()
+        let node_id = if desired_shards == 1 { "local" } else { "s${std.text.show(sid)}" }
+        let h = CrimsonHandler.new(
+            move stx,
+            options.clone(),
+            turso_ver.clone(),
+            turso_mode.clone(),
+            move sfb,
+            move sfby,
+            move sfe,
+            turso_batches,
+            node_id,
+        )
+        h.stats.host_mem_available_bytes = init_host_mem
+        match prebuilt.try_send(move h) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => item.release()
+            .Err(.Closed { item }) => item.release()
+        }
+    }
 
     let server_res: Result<(), crimson.core.Error> = scope {
         let srv_task = fork {
-            let tx = ch.sink()
-            let srv_flushed_batches = flushed_batches.share()
-            let srv_flushed_bytes = flushed_bytes.share()
-            let srv_flush_errors = flush_errors.share()
-            let handler = CrimsonHandler.new(
-                move tx,
-                srv_opts,
-                srv_ver,
-                srv_mode,
-                move srv_flushed_batches,
-                move srv_flushed_bytes,
-                move srv_flush_errors,
-                turso_batches,
-            )
-            handler.stats.host_mem_available_bytes = init_host_mem
-            defer {
-                handler.release()
-            }
-            let listener = http.listen_on(addr, srv_opts.port) catch {
-                e => fail crimson.core.Error.transport("failed to bind ${srv_opts.host}:${std.text.show(srv_opts.port)}: ${std.text.show(e)}")
-            }
-            defer {
-                let _ = try std.sys.Fs.close(move listener)
-            }
-            let http_cfg = http.Config {
-                max_body: srv_opts.max_body_bytes
-                idle_ms: 60000
-                read_progress_ms: 15000
-                write_ms: 30000
-            }
-            let serve_res = match try std.sys.Signals.open([.Int, .Term]) {
-                .Ok(watcher) => {
-                    defer {
-                        let _ = try std.sys.SignalWatcher.close(move watcher)
-                    }
-                    let so = http.ServeOptions {
-                        addr: addr
-                        config: http_cfg
-                        max_conns: srv_opts.max_connections
-                        tick_ms: .None
-                        drain_ms: 2000
-                    }
-                    try http.serve_on_signals_handler_plain(listener, mut handler, watcher, so)
-                }
-                .Err(_) => {
-                    try http.serve_handler(listener, mut handler, http_cfg, srv_opts.max_connections)
-                }
-            }
-            if serve_res is .Err(e) {
-                fail crimson.core.Error.transport("HTTP server error: ${std.text.show(e)}")
-            }
+            run_http_listener_loop(
+                addr,
+                srv_port,
+                desired_shards,
+                srv_max_body,
+                srv_max_conns,
+                prebuilt,
+                stop_flag,
+            )?
         }
         run_periodic_flusher(
             ch,
@@ -679,6 +1382,7 @@ pub fn run_http_server(
         )
         srv_task.join()
     }
+    std.sync.Channel.close_drain(move prebuilt) { move h => h.release() }
     std.sync.Channel.release(move ch)
     std.sync.Shared.release_atomic(move flushed_batches)
     std.sync.Shared.release_atomic(move flushed_bytes)

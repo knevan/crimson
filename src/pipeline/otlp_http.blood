@@ -105,9 +105,10 @@ pub fn decode_body_bounded(
             if raw_body.len() > limits.max_decompressed_bytes {
                 fail crimson.core.Error.capacity_exceeded("request body exceeds limit")
             }
-            for i in 0..raw_body.len() {
-                scratch.decoded_body.push(raw_body[i])
-            }
+            let tmp = std.mem.take(mut scratch.decoded_body)
+            let b = std.bytes.Bytes.from_vec(move tmp)
+            b.push_bytes(raw_body)
+            scratch.decoded_body = b.into_vec()
             raw_body.len()
         }
         .Gzip => {
@@ -159,17 +160,24 @@ pub fn validate_protobuf_wire(payload: [u8], max_message_bytes: u64) -> u64 fail
     field_count
 }
 
-/// Validates JSON payload syntax cleanly (must be a well-formed JSON object).
+/// Validates JSON payload UTF-8 (SIMD, zero-alloc) and leading object delimiter cleanly.
 pub fn validate_json_object(payload: [u8]) fails { crimson.core.Error } {
-    let text = std.text.from_utf8_slice(payload) catch {
+    std.bytes.validate_utf8(payload) catch {
         std.Malformed { .. } => fail crimson.core.Error.invalid_input("JSON payload is not valid UTF-8")
     }
-    let trimmed = text.trim()
-    if trimmed.is_empty() || trimmed.byte(0) != 123 {
+    let n = payload.len()
+    let i: u64 = 0
+    while i < n {
+        let b = payload[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= n || payload[i] != 123 {
         fail crimson.core.Error.invalid_input("OTLP JSON payload must be a JSON object")
     }
-    let cur = std.json.Cursor.new(payload)
-    let _ = cur
 }
 
 /// Full pure OTLP/HTTP validation & in-place redaction pipeline returning exact HTTP status mapping.

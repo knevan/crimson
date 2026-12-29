@@ -30,6 +30,65 @@ pub fn bench_zstd_adaptive(mut b: std.perf.Bencher) -> u64 {
     total
 }
 
+pub fn bench_deflate_fast_adaptive(mut b: std.perf.Bencher) -> u64 {
+    let payload = Vec.new<u8>()
+    for i in 0..1024 {
+        payload.push((i % 16).to_u8() + 65)
+    }
+    let scratch = crimson.db.CodecScratch.new()
+    let total: u64 = 0
+    while b.step() {
+        let enc = crimson.db.compress_adaptive_fast(payload.view_of(), mut scratch)
+        total += enc.bytes.len()
+    }
+    total
+}
+
+priv fn sample_otlp_json_16k() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(18_000)
+    out.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"orders\"}}]},\"scopeSpans\":[{\"spans\":[")
+    for i in 0..96 {
+        if i > 0 { out.push_byte(44u8) }
+        out.push_str("{\"traceId\":\"000000000000000100000000000000a1\",\"spanId\":\"00000000000000b1\",\"name\":\"GET /api/orders/checkout\",\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000000000500000\"}")
+    }
+    out.push_str("]}]}]}")
+    out.into_vec()
+}
+
+pub fn bench_redact_otlp_json_16k(mut b: std.perf.Bencher) -> u64 {
+    let payload = sample_otlp_json_16k()
+    let cfg = crimson.pipeline.RedactConfig.default()
+    let total: u64 = 0
+    while b.step() {
+        let s = payload.items.slice_mut(0, payload.len())
+        let st = crimson.pipeline.redact_in_place(mut s, cfg)
+        total += st.findings + payload.len()
+    }
+    total
+}
+
+pub fn bench_zstd_otlp_16k(mut b: std.perf.Bencher) -> u64 {
+    let payload = sample_otlp_json_16k()
+    let scratch = crimson.db.CodecScratch.new()
+    let total: u64 = 0
+    while b.step() {
+        let enc = crimson.db.compress_adaptive(payload.view_of(), mut scratch)
+        total += enc.bytes.len()
+    }
+    total
+}
+
+pub fn bench_deflate_otlp_16k(mut b: std.perf.Bencher) -> u64 {
+    let payload = sample_otlp_json_16k()
+    let scratch = crimson.db.CodecScratch.new()
+    let total: u64 = 0
+    while b.step() {
+        let enc = crimson.db.compress_adaptive_fast(payload.view_of(), mut scratch)
+        total += enc.bytes.len()
+    }
+    total
+}
+
 pub fn bench_queue_roundtrip(mut b: std.perf.Bencher) -> u64 {
     let q = crimson.core.BoundedQueue.new<u64>(16, 4096, .Reject) catch {
         crimson.core.Error { .. } => return 0

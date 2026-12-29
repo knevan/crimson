@@ -1,0 +1,317 @@
+namespace crimson.tests.verify_extra
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive retention across all 2^10 = 1,024 day subsets + 10-year jump
+// ---------------------------------------------------------------------------
+
+test "exhaustive retention: all 1024 subsets of 10 days obey RET-01..RET-05" {
+    let today_ep: i64 = 20_817
+    let today = crimson.core.DayKey.from_epoch_days(today_ep)?
+
+    for mask in 0u64..1024u64 {
+        let entries = Vec.new<crimson.core.StorageEntry>()
+        let active_past_days: u64 = 0
+        for bit in 0u64..10u64 {
+            let offset = bit.to_i64() - 7
+            let d = crimson.core.DayKey.from_epoch_days(today_ep + offset)?
+            let has_data = ((mask >> bit) & 1u64) == 1u64
+            if has_data && offset <= 0 {
+                active_past_days += 1
+            }
+            entries.push(crimson.core.StorageEntry {
+                name: "p-${std.text.show(bit)}"
+                kind: .Partition { day: d }
+                batch_count: if has_data { 1 } else { 0 }
+                bytes: if has_data { 100 } else { 10 }
+            })
+        }
+        // Always include one non-partition metadata file.
+        entries.push(crimson.core.StorageEntry {
+            name: "audit_meta"
+            kind: .NonPartition
+            batch_count: 1
+            bytes: 42
+        })
+
+        for r in 1u32..=3u32 {
+            let plan = crimson.core.plan_retention(entries.view_of(), today, r)?
+            // Conservation: every entry appears exactly once.
+            assert plan.delete.len() + plan.keep.len() + plan.skipped_non_partition.len() == entries.len()
+            // RET-02: metadata is never deleted.
+            assert plan.skipped_non_partition.len() == 1
+            // RET-01: today (bit 7) and future (bits 8, 9) are never deleted.
+            for i in 0..plan.delete.len() {
+                let nm = plan.delete[i]
+                assert nm != "p-7"
+                assert nm != "p-8"
+                assert nm != "p-9"
+                assert nm != "audit_meta"
+            }
+            let expected_keep_data = std.num.min(active_past_days, r.to_u64())
+            assert plan.keep.len() >= expected_keep_data
+        }
+    }
+}
+
+test "retention handles 10-year forward and backward clock jumps safely" {
+    let base_ep: i64 = 20_817
+    let base = crimson.core.DayKey.from_epoch_days(base_ep)?
+    let entries: Vec<crimson.core.StorageEntry> = [
+        crimson.core.StorageEntry {
+            name: "p-base"
+            kind: .Partition { day: base }
+            batch_count: 5
+            bytes: 500
+        }
+        crimson.core.StorageEntry {
+            name: "p-prev"
+            kind: .Partition { day: crimson.core.DayKey.from_epoch_days(base_ep - 1)? }
+            batch_count: 3
+            bytes: 300
+        }
+        crimson.core.StorageEntry {
+            name: "p-next"
+            kind: .Partition { day: crimson.core.DayKey.from_epoch_days(base_ep + 1)? }
+            batch_count: 2
+            bytes: 200
+        }
+    ]
+
+    // 10-year backward clock jump: nothing at or after past_today is deleted.
+    let past_today = crimson.core.DayKey.from_epoch_days(base_ep - 3650)?
+    let p_back = crimson.core.plan_retention(entries.view_of(), past_today, 1)?
+    assert p_back.delete.is_empty()
+    assert p_back.keep.len() == 3
+
+    // 10-year forward clock jump: keep most recent 1 data-bearing day (`p-next`), delete older 2.
+    let future_today = crimson.core.DayKey.from_epoch_days(base_ep + 3650)?
+    let p_fwd = crimson.core.plan_retention(entries.view_of(), future_today, 1)?
+    assert p_fwd.delete.len() == 2
+    assert p_fwd.keep.len() == 1
+    assert p_fwd.keep[0] == "p-next"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Wider IncidentMachine BFS model check (INC-01..INC-05)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+priv struct WideIncState {
+    pub machine: crimson.core.IncidentMachine
+    pub next_ts: u64
+    pub open_seq_ok: bool
+    pub stale_ok: bool
+    pub last_open_event: Option<bool>
+}
+
+@derive(Copy, Eq)
+priv enum WideIncAction {
+    Ok
+    Fail
+    StaleOk
+    StaleFail
+}
+
+@derive(Copy)
+priv struct WideIncModel {
+    pub fail_threshold: u32
+    pub recover_threshold: u32
+    pub max_ts: u64
+}
+
+impl verify.Model<WideIncState, WideIncAction> for WideIncModel {
+    fn init(m: Self, mut out: Vec<WideIncState>) {
+        let cfg = crimson.core.IncidentConfig {
+            fail_threshold: m.fail_threshold
+            recover_threshold: m.recover_threshold
+        }
+        let mach = crimson.core.IncidentMachine {
+            config: cfg
+            state: .Unknown
+            last_ts_ms: .None
+            open_incident: false
+            opened_count: 0
+            recovered_count: 0
+        }
+        out.push(WideIncState {
+            machine: mach
+            next_ts: 1
+            open_seq_ok: true
+            stale_ok: true
+            last_open_event: .None
+        })
+    }
+
+    fn actions(m: Self, s: WideIncState, mut out: Vec<WideIncAction>) {
+        if s.next_ts <= m.max_ts {
+            out.push(.Ok)
+            out.push(.Fail)
+            if s.machine.last_ts_ms.is_some() {
+                out.push(.StaleOk)
+                out.push(.StaleFail)
+            }
+        }
+    }
+
+    fn step(_m: Self, s: WideIncState, a: WideIncAction) -> Option<WideIncState> {
+        let next = s.clone()
+        if a == .StaleOk || a == .StaleFail {
+            let .Some(prev) = next.machine.last_ts_ms else {
+                return .None
+            }
+            if prev == 0 {
+                return .None
+            }
+            let before = next.machine.clone()
+            let ev = next.machine.observe(a == .StaleOk, prev - 1)
+            if ev != .IgnoredStale || next.machine != before {
+                next.stale_ok = false
+            }
+            return .Some(next)
+        }
+        let ev = next.machine.observe(a == .Ok, next.next_ts)
+        next.next_ts += 1
+        match ev {
+            .Opened { .. } => {
+                if next.last_open_event == .Some(true) {
+                    next.open_seq_ok = false
+                }
+                next.last_open_event = .Some(true)
+            }
+            .Recovered { .. } => {
+                if next.last_open_event != .Some(true) {
+                    next.open_seq_ok = false
+                }
+                next.last_open_event = .Some(false)
+            }
+            _ => {}
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: WideIncState, mut broken: Vec<verify.FailureId>) {
+        if !s.machine.invariants_hold() || !s.open_seq_ok || !s.stale_ok {
+            broken.push(verify.FailureId.invariant("wide_incident_bfs", .Custom("INC-01..INC-05")))
+        }
+    }
+}
+
+test "verify model check: wider IncidentMachine BFS (max_ts=10, thresholds 2/3)" {
+    let model = WideIncModel { fail_threshold: 2, recover_threshold: 3, max_ts: 10 }
+    let spec = verify.spec(model)
+    let _ = spec.explore(verify.ExploreOptions {
+        name: "wide_incident_bfs"
+        max_states: .Some(25_000)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Differential test: summarize_services vs naive reference counts
+// ---------------------------------------------------------------------------
+
+test "differential: summarize_services matches naive manual aggregation across 200 trials" {
+    let proof = verify.check(verify.TrialOptions { name: "diff_service_summary", trials: 200 }) { t =>
+        let names: Vec<str> = ["api", "auth", "billing", "worker"]
+        let envs: Vec<str> = ["prod", "staging"]
+        let num_rollups = t.uint_span(1, 12)
+        let rollups = Vec.new<crimson.db.BatchRollup>()
+        let expected_reqs = Map.new<str, u64>()
+        let expected_errs = Map.new<str, u64>()
+        let expected_dur = Map.new<str, u64>()
+        let expected_max = Map.new<str, u64>()
+
+        for r in 0..num_rollups {
+            let entries = Vec.new<crimson.db.ServiceRollup>()
+            let n_entries = t.uint_span(1, 5)
+            for _ in 0..n_entries {
+                let svc = names[t.uint_span(0, names.len() - 1)].clone()
+                let env = envs[t.uint_span(0, envs.len() - 1)].clone()
+                let req = t.uint_span(1, 50)
+                let err = t.uint_span(0, req)
+                let dur = t.uint_span(10, 5000)
+                let mx = t.uint_span(dur / req, dur)
+                entries.push(crimson.db.ServiceRollup {
+                    service: svc.clone()
+                    environment: env
+                    version: "v${std.text.show(r + 1)}"
+                    counts: crimson.db.RedCounts {
+                        requests: req
+                        errors: err
+                        total_duration_ns: dur
+                        max_duration_ns: mx
+                    }
+                })
+                let prev_r = expected_reqs.lookup(svc) ?? 0
+                let prev_e = expected_errs.lookup(svc) ?? 0
+                let prev_d = expected_dur.lookup(svc) ?? 0
+                let prev_m = expected_max.lookup(svc) ?? 0
+                expected_reqs.insert(svc.clone(), prev_r + req)
+                expected_errs.insert(svc.clone(), prev_e + err)
+                expected_dur.insert(svc.clone(), prev_d + dur)
+                expected_max.insert(svc, std.num.max(prev_m, mx))
+            }
+            rollups.push(crimson.db.BatchRollup {
+                min_received_ns: crimson.core.TimestampNs { raw: r * 1000 }
+                max_received_ns: crimson.core.TimestampNs { raw: (r + 1) * 1000 }
+                max_severity: .Info
+                max_span_duration_ns: 0
+                red: entries
+                latency_kll_bytes: []
+            })
+        }
+
+        let got = crimson.analytics.summarize_services(rollups.view_of())
+        if got.len() != expected_reqs.len() {
+            return false
+        }
+        for i in 0..got.len() {
+            let s = got[i]
+            if (expected_reqs.lookup(s.service) ?? 0) != s.counts.requests { return false }
+            if (expected_errs.lookup(s.service) ?? 0) != s.counts.errors { return false }
+            if (expected_dur.lookup(s.service) ?? 0) != s.counts.total_duration_ns { return false }
+            if (expected_max.lookup(s.service) ?? 0) != s.counts.max_duration_ns { return false }
+        }
+        true
+    }
+    proof.assert_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Randomized redaction corpus & idempotency (500 trials)
+// ---------------------------------------------------------------------------
+
+test "verify property: redaction corpus leaks zero secrets and is idempotent" {
+    let cfg = crimson.pipeline.RedactConfig.default()
+    let proof = verify.check(verify.TrialOptions { name: "redact_corpus_idempotent", trials: 500 }) { t =>
+        let token = "tok_${std.text.show(t.uint_span(100000, 999999))}_zzq"
+        let pwd = "pwd_${std.text.show(t.uint_span(100000, 999999))}_xyz"
+        let kind = t.uint_span(0, 4)
+        let raw = if kind == 0 {
+            "Authorization: Bearer ${token}"
+        } else if kind == 1 {
+            "https://alice:${pwd}@db.internal/orders"
+        } else if kind == 2 {
+            "{\"password\":\"${pwd}\",\"ok\":true}"
+        } else if kind == 3 {
+            "api_key=${token} status=200"
+        } else {
+            "token=${token} password=${pwd}"
+        }
+
+        let buf = std.bytes.of_str(raw)
+        let s1 = buf.items.slice_mut(0, buf.len())
+        let _ = crimson.pipeline.redact_in_place(mut s1, cfg)
+        let once = std.text.from_utf8(buf.clone()) catch {
+            std.Malformed { .. } => return false
+        }
+        if kind != 1 && once.contains(token) { return false }
+        if (kind == 1 || kind == 2 || kind == 4) && once.contains(pwd) { return false }
+
+        // Idempotency: second redaction pass must produce identical bytes.
+        let snapshot = buf.clone()
+        let s2 = buf.items.slice_mut(0, buf.len())
+        let _ = crimson.pipeline.redact_in_place(mut s2, cfg)
+        buf == snapshot
+    }
+    proof.assert_ok()
+}
