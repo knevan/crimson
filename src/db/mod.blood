@@ -1,6 +1,6 @@
 namespace crimson.db
 
-/// Compression algorithm applied to stored telemetry payload blobs.
+/// Compression algorithm applied to stored telemetry payload blobs (STR-04).
 @derive(Copy, Eq)
 pub enum Compression {
     None
@@ -8,7 +8,125 @@ pub enum Compression {
     Deflate
 }
 
-/// Metadata describing one logical time partition in Turso storage.
+/// Idempotency key uniquely identifying one telemetry batch across retries (STR-01).
+@derive(Eq, Hash)
+pub struct BatchId {
+    pub node_instance_id: str
+    pub batch_seq: crimson.core.BatchSeq
+}
+
+pub fn BatchId.key_string(id: BatchId) -> str {
+    "${id.node_instance_id}:${std.text.show(id.batch_seq.value)}"
+}
+
+/// Exact RED (Rate, Errors, Duration) counters accumulated per `(service, environment, version)`.
+@derive(Copy, Eq)
+pub struct RedCounts {
+    pub requests: u64
+    pub errors: u64
+    pub total_duration_ns: u64
+    pub max_duration_ns: u64
+}
+
+pub fn RedCounts.empty() -> RedCounts {
+    RedCounts {
+        requests: 0
+        errors: 0
+        total_duration_ns: 0
+        max_duration_ns: 0
+    }
+}
+
+pub fn RedCounts.merge(a: RedCounts, b: RedCounts) -> RedCounts {
+    RedCounts {
+        requests: a.requests + b.requests
+        errors: a.errors + b.errors
+        total_duration_ns: a.total_duration_ns + b.total_duration_ns
+        max_duration_ns: std.num.max(a.max_duration_ns, b.max_duration_ns)
+    }
+}
+
+/// Per-service rollup entry stored inline with each batch rollup note (STR-03).
+@derive(Eq)
+pub struct ServiceRollup {
+    pub service: str
+    pub environment: str
+    pub version: str
+    pub counts: RedCounts
+}
+
+/// Compact batch rollup note committed in the same transaction as the batch blob (STR-03).
+@derive(Eq)
+pub struct BatchRollup {
+    pub min_received_ns: crimson.core.TimestampNs
+    pub max_received_ns: crimson.core.TimestampNs
+    pub max_severity: crimson.core.Severity
+    pub max_span_duration_ns: u64
+    pub red: Vec<ServiceRollup>
+    pub latency_kll_bytes: Vec<u8>
+}
+
+pub fn BatchRollup.empty(at: crimson.core.TimestampNs) -> BatchRollup {
+    BatchRollup {
+        min_received_ns: at
+        max_received_ns: at
+        max_severity: .Trace
+        max_span_duration_ns: 0
+        red: []
+        latency_kll_bytes: []
+    }
+}
+
+/// Canonical telemetry batch record persisted in Turso DB partitions.
+@derive(Eq)
+pub struct TelemetryBatch {
+    pub id: BatchId
+    pub day: crimson.core.DayKey
+    pub signal: crimson.core.SignalKind
+    pub schema_version: u32
+    pub compression: Compression
+    pub payload: Vec<u8>
+    pub raw_len: u64
+    pub rollup: BatchRollup
+    pub trace_filter_bytes: Vec<u8>
+}
+
+/// Outcome of an idempotent `write_batches` transaction.
+@derive(Copy, Eq)
+pub struct WriteOutcome {
+    pub inserted: u64
+    pub deduplicated: u64
+}
+
+/// Filter parameters for partition-scoped batch queries.
+@derive(Eq)
+pub struct QueryFilter {
+    pub day_start: crimson.core.DayKey
+    pub day_end: crimson.core.DayKey
+    pub signal: Option<crimson.core.SignalKind>
+    pub min_severity: Option<crimson.core.Severity>
+    pub service: Option<str>
+    pub limit: u64
+}
+
+/// Kind of auxiliary inverted/filter index segment stored per partition.
+@derive(Copy, Eq)
+pub enum IndexKind {
+    TraceBloom
+    TokenRoaring
+    TrigramRoaring
+}
+
+/// Serialized index segment stored in `trace_index` or `token_index`.
+@derive(Eq)
+pub struct IndexSegment {
+    pub day: crimson.core.DayKey
+    pub kind: IndexKind
+    pub key: str
+    pub data: Vec<u8>
+}
+
+/// Metadata describing one logical UTC daily partition in Turso storage.
 @derive(Copy, Eq)
 pub struct PartitionMeta {
     pub day: crimson.core.DayKey
@@ -17,8 +135,41 @@ pub struct PartitionMeta {
     pub total_bytes: u64
 }
 
-/// Abstract database service boundary enabling Turso Remote, Turso Native FFI,
-/// and deterministic in-memory test backends behind one uniform effect.
+/// Summary returned by a retention execution pass.
+@derive(Copy, Eq)
+pub struct RetentionSummary {
+    pub deleted_partitions: u64
+    pub deleted_batches: u64
+    pub deleted_bytes: u64
+    pub kept_partitions: u64
+}
+
+/// Result of a CDC sync / checkpoint against remote Turso Cloud (EmbeddedReplica mode).
+@derive(Copy, Eq)
+pub struct SyncResult {
+    pub synced_frames: u64
+    pub remote_lag_ms: u64
+}
+
+/// Abstract database service boundary enabling Turso Remote (Hrana HTTP/WS),
+/// Turso Native FFI (MVCC / EmbeddedReplica), and deterministic in-memory test
+/// backends behind one uniform effect.
 pub service Store {
+    fn write_batches(batches: [TelemetryBatch]) -> WriteOutcome fails { crimson.core.Error }
+    fn query_batches(filter: QueryFilter) -> Vec<TelemetryBatch> fails { crimson.core.Error }
+    fn read_partition_meta(day: crimson.core.DayKey) -> Option<PartitionMeta> fails { crimson.core.Error }
+    fn upsert_index_segment(segment: IndexSegment) fails { crimson.core.Error }
+    fn exec_retention(today: crimson.core.DayKey, retention_days: u32) -> RetentionSummary fails { crimson.core.Error }
+    fn checkpoint_sync() -> SyncResult fails { crimson.core.Error }
     fn health_check() -> bool fails { crimson.core.Error }
+}
+
+test "RedCounts.merge sums counts and keeps max duration" {
+    let a = RedCounts { requests: 10, errors: 1, total_duration_ns: 500, max_duration_ns: 120 }
+    let b = RedCounts { requests: 5, errors: 2, total_duration_ns: 300, max_duration_ns: 200 }
+    let m = RedCounts.merge(a, b)
+    assert m.requests == 15
+    assert m.errors == 3
+    assert m.total_duration_ns == 800
+    assert m.max_duration_ns == 200
 }

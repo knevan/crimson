@@ -21,7 +21,7 @@ pub enum EnqueueOutcome {
 }
 
 /// Exact accounting snapshot for bounded queue conservation invariants (QUE-01..QUE-06).
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct QueueStats {
     pub accepted: u64
     pub flushed: u64

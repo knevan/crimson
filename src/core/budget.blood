@@ -41,7 +41,7 @@ pub struct Reservation {
 }
 
 /// Pure, overflow-safe Unified Memory Governor enforcing MEM-01..MEM-05.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct MemoryGovernor {
     pub limits: MemoryLimits
     pub ingest_body_used: u64

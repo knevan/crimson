@@ -1,0 +1,79 @@
+namespace crimson.db
+
+/// Current storage schema version written into `audit_meta` and every partition record (STR-02).
+pub const CURRENT_SCHEMA_VERSION: u32 = 1
+
+/// One versioned DDL migration step executed in ascending version order.
+pub struct Migration {
+    pub version: u32
+    pub name: str
+    pub statements: Vec<str>
+}
+
+/// Verifies that a persisted schema version is forward-compatible with this binary (STR-02).
+pub fn validate_schema_version(found: u32) fails { crimson.core.Error } {
+    if found == 0 {
+        fail crimson.core.Error.storage("corrupt schema version 0 in storage metadata")
+    }
+    if found > CURRENT_SCHEMA_VERSION {
+        fail crimson.core.Error.storage(
+            "unsupported future schema version ${std.text.show(found)} (max supported: ${std.text.show(CURRENT_SCHEMA_VERSION)})"
+        )
+    }
+}
+
+/// Returns the ordered list of DDL migrations up to `CURRENT_SCHEMA_VERSION`.
+pub fn schema_migrations() -> Vec<Migration> {
+    let v1_stmts: Vec<str> = [
+        "CREATE TABLE IF NOT EXISTS audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ns INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS telemetry_batches (node_instance_id TEXT NOT NULL, batch_seq INTEGER NOT NULL, day_key INTEGER NOT NULL, signal INTEGER NOT NULL, schema_version INTEGER NOT NULL, compression INTEGER NOT NULL, raw_len INTEGER NOT NULL, payload BLOB NOT NULL, trace_filter BLOB NOT NULL, PRIMARY KEY (node_instance_id, batch_seq))"
+        "CREATE INDEX IF NOT EXISTS idx_batches_day_signal ON telemetry_batches (day_key, signal)"
+        "CREATE TABLE IF NOT EXISTS batch_rollups (node_instance_id TEXT NOT NULL, batch_seq INTEGER NOT NULL, day_key INTEGER NOT NULL, min_received_ns INTEGER NOT NULL, max_received_ns INTEGER NOT NULL, max_severity INTEGER NOT NULL, max_span_duration_ns INTEGER NOT NULL, red_json TEXT NOT NULL, latency_kll BLOB NOT NULL, PRIMARY KEY (node_instance_id, batch_seq))"
+        "CREATE INDEX IF NOT EXISTS idx_rollups_day_time ON batch_rollups (day_key, min_received_ns, max_received_ns)"
+        "CREATE TABLE IF NOT EXISTS trace_index (day_key INTEGER NOT NULL, trace_id BLOB NOT NULL, node_instance_id TEXT NOT NULL, batch_seq INTEGER NOT NULL, PRIMARY KEY (day_key, trace_id, node_instance_id, batch_seq))"
+        "CREATE TABLE IF NOT EXISTS token_index (day_key INTEGER NOT NULL, index_kind INTEGER NOT NULL, token TEXT NOT NULL, roaring_bitmap BLOB NOT NULL, PRIMARY KEY (day_key, index_kind, token))"
+        "CREATE TABLE IF NOT EXISTS error_groups (fingerprint TEXT PRIMARY KEY, service TEXT NOT NULL, state TEXT NOT NULL, first_seen_ns INTEGER NOT NULL, last_seen_ns INTEGER NOT NULL, event_count INTEGER NOT NULL, sample_trace_id BLOB)"
+        "CREATE TABLE IF NOT EXISTS uptime_state (check_id TEXT PRIMARY KEY, state TEXT NOT NULL, last_ts_ms INTEGER NOT NULL, consecutive_failures INTEGER NOT NULL, consecutive_successes INTEGER NOT NULL, open_incident INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS uptime_hourly (check_id TEXT NOT NULL, hour_epoch INTEGER NOT NULL, ok_count INTEGER NOT NULL, fail_count INTEGER NOT NULL, total_latency_ms INTEGER NOT NULL, PRIMARY KEY (check_id, hour_epoch))"
+        "CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, source_kind TEXT NOT NULL, source_id TEXT NOT NULL, opened_at_ms INTEGER NOT NULL, recovered_at_ms INTEGER, summary TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS alert_state (rule_id TEXT PRIMARY KEY, state TEXT NOT NULL, last_eval_ms INTEGER NOT NULL, last_notified_ms INTEGER NOT NULL, pending_outbox_json TEXT NOT NULL)"
+        "INSERT OR REPLACE INTO audit_meta (key, value, updated_at_ns) VALUES ('schema_version', '1', 0)"
+    ]
+    [
+        Migration {
+            version: 1
+            name: "initial_crimson_turso_schema"
+            statements: v1_stmts
+        }
+    ]
+}
+
+/// Returns only the migrations strictly newer than `current_version`.
+pub fn pending_migrations(current_version: u32) -> Vec<Migration> fails { crimson.core.Error } {
+    if current_version > CURRENT_SCHEMA_VERSION {
+        validate_schema_version(current_version)?
+    }
+    let all = schema_migrations()
+    let pending = Vec.new<Migration>()
+    for i in 0..all.len() {
+        if all[i].version > current_version {
+            pending.push(all[i].clone())
+        }
+    }
+    pending
+}
+
+test "schema migrations validate forward compatibility and cover all core tables" {
+    validate_schema_version(1)?
+    assert (try validate_schema_version(0)).is_err()
+    assert (try validate_schema_version(CURRENT_SCHEMA_VERSION + 1)).is_err()
+
+    let pending_fresh = pending_migrations(0)?
+    assert pending_fresh.len() == 1
+    assert pending_fresh[0].statements.len() == 13
+
+    let pending_current = pending_migrations(CURRENT_SCHEMA_VERSION)?
+    assert pending_current.is_empty()
+
+    assert (try pending_migrations(99)).is_err()
+}

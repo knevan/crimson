@@ -1,0 +1,371 @@
+namespace crimson.db
+
+/// Programmable fault-injection plan for deterministic `MemoryStore` simulation testing.
+@derive(Copy, Eq)
+pub struct FaultPlan {
+    pub latency_ms: u64
+    pub fail_next_writes: u32
+    pub fail_next_queries: u32
+    /// When true, the next `write_batches` commits data AND returns a `Transport` error
+    /// to simulate ambiguous network timeout after server commit (tests STR-01 idempotency).
+    pub ambiguous_commit_next: bool
+    pub disk_full: bool
+    pub sync_fails: bool
+}
+
+pub fn FaultPlan.none() -> FaultPlan {
+    FaultPlan {
+        latency_ms: 0
+        fail_next_writes: 0
+        fail_next_queries: 0
+        ambiguous_commit_next: false
+        disk_full: false
+        sync_fails: false
+    }
+}
+
+/// Pure, deterministic in-memory backend implementing all `Store` contract operations.
+pub struct MemoryStore {
+    pub schema_version: u32
+    pub batches: Map<str, TelemetryBatch>
+    pub batch_order: Vec<str>
+    pub segments: Map<str, IndexSegment>
+    pub faults: FaultPlan
+    pub last_latency_ms: u64
+    pub sync_count: u64
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore {
+        schema_version: CURRENT_SCHEMA_VERSION
+        batches: Map.new<str, TelemetryBatch>()
+        batch_order: []
+        segments: Map.new<str, IndexSegment>()
+        faults: FaultPlan.none()
+        last_latency_ms: 0
+        sync_count: 0
+    }
+}
+
+priv fn index_kind_tag(k: IndexKind) -> str {
+    match k {
+        .TraceBloom => "trace_bloom"
+        .TokenRoaring => "token_roaring"
+        .TrigramRoaring => "trigram_roaring"
+    }
+}
+
+priv fn segment_key(day: crimson.core.DayKey, kind: IndexKind, key: str) -> str {
+    "${std.text.show(day.to_epoch_days())}:${index_kind_tag(kind)}:${key}"
+}
+
+priv fn severity_rank(s: crimson.core.Severity) -> u8 {
+    match s {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Fatal => 5
+    }
+}
+
+priv fn batch_matches_service(b: TelemetryBatch, wanted: str) -> bool {
+    for i in 0..b.rollup.red.len() {
+        if b.rollup.red[i].service == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn MemoryStore.write_batches(
+    mut s: MemoryStore,
+    batches: [TelemetryBatch],
+) -> WriteOutcome fails { crimson.core.Error } {
+    validate_schema_version(s.schema_version)?
+    s.last_latency_ms = s.faults.latency_ms
+
+    if s.faults.disk_full {
+        fail crimson.core.Error.capacity_exceeded("simulated disk/quota full")
+    }
+    if s.faults.fail_next_writes > 0 {
+        s.faults.fail_next_writes -= 1
+        fail crimson.core.Error.transport("simulated transient Turso write failure")
+    }
+
+    let inserted: u64 = 0
+    let deduplicated: u64 = 0
+    for i in 0..batches.len() {
+        let b = batches[i].clone()
+        validate_schema_version(b.schema_version)?
+        if !b.day.is_valid_strict() {
+            fail crimson.core.Error.invalid_input("batch DayKey is not a valid UTC calendar date")
+        }
+        let key = b.id.key_string()
+        if s.batches.contains(key) {
+            deduplicated += 1
+        } else {
+            s.batches.insert(key.clone(), b)
+            s.batch_order.push(key)
+            inserted += 1
+        }
+    }
+
+    if s.faults.ambiguous_commit_next {
+        s.faults.ambiguous_commit_next = false
+        fail crimson.core.Error.transport("simulated ambiguous timeout after commit")
+    }
+
+    WriteOutcome { inserted: inserted, deduplicated: deduplicated }
+}
+
+pub fn MemoryStore.query_batches(
+    mut s: MemoryStore,
+    filter: QueryFilter,
+) -> Vec<TelemetryBatch> fails { crimson.core.Error } {
+    validate_schema_version(s.schema_version)?
+    s.last_latency_ms = s.faults.latency_ms
+
+    if s.faults.fail_next_queries > 0 {
+        s.faults.fail_next_queries -= 1
+        fail crimson.core.Error.transport("simulated transient Turso query failure")
+    }
+
+    let start_ep = filter.day_start.to_epoch_days()
+    let end_ep = filter.day_end.to_epoch_days()
+    if end_ep < start_ep {
+        fail crimson.core.Error.invalid_input("QueryFilter day_end precedes day_start")
+    }
+
+    let out = Vec.new<TelemetryBatch>()
+    for i in 0..s.batch_order.len() {
+        if filter.limit > 0 && out.len() >= filter.limit {
+            break
+        }
+        let key = s.batch_order[i].clone()
+        if s.batches.get_view(key) is .Some(bv) {
+            let b = bv.to_owned()
+            let ep = b.day.to_epoch_days()
+            if ep < start_ep || ep > end_ep {
+                continue
+            }
+            if filter.signal is .Some(sig) {
+                if b.signal != sig {
+                    continue
+                }
+            }
+            if filter.min_severity is .Some(min_sev) {
+                if severity_rank(b.rollup.max_severity) < severity_rank(min_sev) {
+                    continue
+                }
+            }
+            if filter.service is .Some(svc) {
+                if !batch_matches_service(b, svc) {
+                    continue
+                }
+            }
+            out.push(b)
+        }
+    }
+    out
+}
+
+pub fn MemoryStore.read_partition_meta(
+    s: MemoryStore,
+    day: crimson.core.DayKey,
+) -> Option<PartitionMeta> fails { crimson.core.Error } {
+    validate_schema_version(s.schema_version)?
+    let target_ep = day.to_epoch_days()
+    let count: u64 = 0
+    let total_bytes: u64 = 0
+
+    for i in 0..s.batch_order.len() {
+        if s.batches.get_view(s.batch_order[i]) is .Some(bv) {
+            if bv.day.to_epoch_days() == target_ep {
+                count += 1
+                total_bytes += bv.payload.len()
+            }
+        }
+    }
+    if count == 0 {
+        .None
+    } else {
+        .Some(PartitionMeta {
+            day: day
+            schema_version: s.schema_version
+            batch_count: count
+            total_bytes: total_bytes
+        })
+    }
+}
+
+pub fn MemoryStore.upsert_index_segment(
+    mut s: MemoryStore,
+    segment: IndexSegment,
+) fails { crimson.core.Error } {
+    validate_schema_version(s.schema_version)?
+    if s.faults.disk_full {
+        fail crimson.core.Error.capacity_exceeded("simulated disk/quota full on index write")
+    }
+    let key = segment_key(segment.day, segment.kind, segment.key)
+    s.segments.insert(key, segment.clone())
+}
+
+pub fn MemoryStore.get_index_segment(
+    s: MemoryStore,
+    day: crimson.core.DayKey,
+    kind: IndexKind,
+    key: str,
+) -> Option<IndexSegment> {
+    match s.segments.get_view(segment_key(day, kind, key)) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn MemoryStore.exec_retention(
+    mut s: MemoryStore,
+    today: crimson.core.DayKey,
+    retention_days: u32,
+) -> RetentionSummary fails { crimson.core.Error } {
+    validate_schema_version(s.schema_version)?
+
+    // Aggregate per-day batch stats into StorageEntry items for crimson.core.plan_retention.
+    let by_ep = Map.new<i64, (crimson.core.DayKey, u64, u64)>()
+    for i in 0..s.batch_order.len() {
+        if s.batches.get_view(s.batch_order[i]) is .Some(bv) {
+            let ep = bv.day.to_epoch_days()
+            let cur = by_ep.lookup(ep) ?? (bv.day, 0u64, 0u64)
+            by_ep.insert(ep, (cur.0, cur.1 + 1, cur.2 + bv.payload.len()))
+        }
+    }
+
+    let entries = Vec.new<crimson.core.StorageEntry>()
+    by_ep.for_each() { ep, info =>
+        entries.push(crimson.core.StorageEntry {
+            name: std.text.show(ep)
+            kind: .Partition { day: info.0 }
+            batch_count: info.1
+            bytes: info.2
+        })
+    }
+
+    let plan = crimson.core.plan_retention(entries.view_of(), today, retention_days)?
+    let delete_eps = Set.new<i64>()
+    for i in 0..plan.delete.len() {
+        let ep = std.num.parse_i64(plan.delete[i]) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        let _ = delete_eps.insert(ep)
+    }
+
+    let kept_order = Vec.new<str>()
+    let deleted_batches: u64 = 0
+    for i in 0..s.batch_order.len() {
+        let key = s.batch_order[i].clone()
+        let should_delete = match s.batches.get_view(key) {
+            .Some(bv) => delete_eps.contains(bv.day.to_epoch_days())
+            .None => false
+        }
+        if should_delete {
+            let _ = s.batches.remove(key)
+            deleted_batches += 1
+        } else {
+            kept_order.push(key)
+        }
+    }
+    s.batch_order = kept_order
+
+    RetentionSummary {
+        deleted_partitions: plan.delete.len()
+        deleted_batches: deleted_batches
+        deleted_bytes: plan.deleted_bytes
+        kept_partitions: plan.keep.len()
+    }
+}
+
+pub fn MemoryStore.checkpoint_sync(mut s: MemoryStore) -> SyncResult fails { crimson.core.Error } {
+    validate_schema_version(s.schema_version)?
+    if s.faults.sync_fails {
+        fail crimson.core.Error.transport("simulated Turso CDC sync failure")
+    }
+    s.sync_count += 1
+    SyncResult {
+        synced_frames: s.batch_order.len()
+        remote_lag_ms: s.faults.latency_ms
+    }
+}
+
+pub fn MemoryStore.health_check(s: MemoryStore) -> bool {
+    s.schema_version == CURRENT_SCHEMA_VERSION && !s.faults.disk_full && s.faults.fail_next_writes == 0
+}
+
+priv fn make_test_batch(node: str, seq: u64, day: crimson.core.DayKey, payload: [u8]) -> TelemetryBatch {
+    TelemetryBatch {
+        id: BatchId { node_instance_id: node.clone(), batch_seq: crimson.core.BatchSeq { value: seq } }
+        day: day
+        signal: .Traces
+        schema_version: CURRENT_SCHEMA_VERSION
+        compression: .None
+        payload: payload.to_vec()
+        raw_len: payload.len()
+        rollup: BatchRollup {
+            min_received_ns: crimson.core.TimestampNs { raw: 100 }
+            max_received_ns: crimson.core.TimestampNs { raw: 200 }
+            max_severity: .Error
+            max_span_duration_ns: 5000
+            red: [ServiceRollup {
+                service: "api"
+                environment: "prod"
+                version: "v1"
+                counts: RedCounts { requests: 1, errors: 1, total_duration_ns: 5000, max_duration_ns: 5000 }
+            }]
+            latency_kll_bytes: []
+        }
+        trace_filter_bytes: []
+    }
+}
+
+test "MemoryStore enforces idempotency across ambiguous commit retries" {
+    let store = MemoryStore.new()
+    let day = crimson.core.DayKey.from_ymd_strict(2026, 12, 29)?
+    let batch = make_test_batch("node-a", 1, day, [1u8, 2, 3, 4])
+
+    store.faults.ambiguous_commit_next = true
+    assert (try store.write_batches([batch.clone()])).is_err()
+
+    // Retry after ambiguous timeout must deduplicate rather than duplicate (STR-01).
+    let retry = store.write_batches([batch])?
+    assert retry.inserted == 0
+    assert retry.deduplicated == 1
+
+    let meta = store.read_partition_meta(day)?
+    assert meta.is_some()
+    if meta is .Some(m) {
+        assert m.batch_count == 1
+        assert m.total_bytes == 4
+    }
+}
+
+test "MemoryStore retention prunes only expired data-bearing days" {
+    let store = MemoryStore.new()
+    let d1 = crimson.core.DayKey.from_ymd_strict(2026, 12, 26)?
+    let d2 = crimson.core.DayKey.from_ymd_strict(2026, 12, 28)?
+    let today = crimson.core.DayKey.from_ymd_strict(2026, 12, 29)?
+
+    let _ = store.write_batches([
+        make_test_batch("n", 1, d1, [1u8, 2])
+        make_test_batch("n", 2, d2, [3u8, 4, 5])
+        make_test_batch("n", 3, today, [6u8])
+    ])?
+
+    let summary = store.exec_retention(today, 2)?
+    assert summary.deleted_partitions == 1
+    assert summary.deleted_batches == 1
+    assert summary.deleted_bytes == 2
+    assert summary.kept_partitions == 2
+    assert (store.read_partition_meta(d1)?).is_none()
+    assert (store.read_partition_meta(today)?).is_some()
+}

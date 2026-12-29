@@ -1,0 +1,199 @@
+namespace crimson.db
+
+/// Configuration for the batched writer pipeline and retry policy.
+@derive(Copy, Eq)
+pub struct WriterConfig {
+    pub max_batch_items: u64
+    pub max_batch_bytes: u64
+    pub max_retries: u64
+    pub base_backoff_ms: u64
+    pub max_backoff_ms: u64
+}
+
+pub fn WriterConfig.default() -> WriterConfig {
+    WriterConfig {
+        max_batch_items: 64
+        max_batch_bytes: 2 * 1024 * 1024
+        max_retries: 5
+        base_backoff_ms: 50
+        max_backoff_ms: 5000
+    }
+}
+
+/// Cumulative counters emitted by `WriterPipeline`.
+@derive(Copy, Eq)
+pub struct WriterMetrics {
+    pub batches_flushed: u64
+    pub items_flushed: u64
+    pub items_deduplicated: u64
+    pub retries_performed: u64
+    pub transient_errors: u64
+    pub permanent_errors: u64
+    pub requeued_batches: u64
+}
+
+pub fn WriterMetrics.empty() -> WriterMetrics {
+    WriterMetrics {
+        batches_flushed: 0
+        items_flushed: 0
+        items_deduplicated: 0
+        retries_performed: 0
+        transient_errors: 0
+        permanent_errors: 0
+        requeued_batches: 0
+    }
+}
+
+/// Outcome of one flush cycle executed against a `Store`.
+@derive(Copy, Eq)
+pub enum FlushOutcome {
+    Idle
+    Committed { inserted: u64, deduplicated: u64, attempts: u64 }
+    RequeuedAfterTransientError { items: u64, attempts: u64 }
+    RequeuedAfterPermanentError { items: u64 }
+}
+
+/// Returns true only for transient errors eligible for retry-same-batch semantics.
+pub fn is_retryable_error(err: crimson.core.Error) -> bool {
+    match err.kind {
+        .Transport | .Timeout => true
+        _ => false
+    }
+}
+
+/// Builds a bounded exponential backoff schedule using Blood's `schedule` package.
+pub fn build_retry_schedule(config: WriterConfig) -> schedule.Schedule fails { crimson.core.Error } {
+    let exp = schedule.exponential(schedule.ms(config.base_backoff_ms))
+    let capped = exp.capped(schedule.ms(config.max_backoff_ms)) catch {
+        e => fail crimson.core.Error.invalid_config("invalid backoff cap: ${std.text.show(e)}")
+    }
+    capped.with_recurs(config.max_retries) catch {
+        e => fail crimson.core.Error.invalid_config("invalid retry count: ${std.text.show(e)}")
+    }
+}
+
+/// Drains one batch from `queue` and flushes it to `store` with retry-same-batch semantics.
+///
+/// Guarantees:
+/// - Never silently drops telemetry on transient failure: exhaustively retried batches
+///   are restored to the front of the queue in original FIFO order (`QUE-04`, `QUE-06`).
+/// - Tracks exact retry delays using `schedule.Driver` deterministically (no wall-clock sleep
+///   required in pure unit/simulation tests).
+pub fn flush_one_batch_memory(
+    mut queue: crimson.core.BoundedQueue<TelemetryBatch>,
+    mut store: MemoryStore,
+    config: WriterConfig,
+    mut metrics: WriterMetrics,
+) -> FlushOutcome fails { crimson.core.Error } {
+    let entries = queue.drain_batch(config.max_batch_items, config.max_batch_bytes)
+    if entries.is_empty() {
+        return .Idle
+    }
+
+    let total_items = entries.len()
+    let total_bytes: u64 = 0
+    let payloads = Vec.with_capacity<TelemetryBatch>(total_items)
+    for i in 0..total_items {
+        total_bytes += entries[i].bytes
+        payloads.push(entries[i].payload.clone())
+    }
+
+    let sched = build_retry_schedule(config)?
+    let driver = sched.start_at(0)
+    let attempts: u64 = 0
+
+    loop {
+        attempts += 1
+        match try store.write_batches(payloads.view_of()) {
+            .Ok(res) => {
+                queue.ack_in_flight(total_items, total_bytes)?
+                metrics.batches_flushed += 1
+                metrics.items_flushed += res.inserted
+                metrics.items_deduplicated += res.deduplicated
+                return .Committed {
+                    inserted: res.inserted
+                    deduplicated: res.deduplicated
+                    attempts: attempts
+                }
+            }
+            .Err(err) => {
+                if !is_retryable_error(err) {
+                    metrics.permanent_errors += 1
+                    metrics.requeued_batches += 1
+                    queue.requeue_front(move entries)?
+                    return .RequeuedAfterPermanentError { items: total_items }
+                }
+                metrics.transient_errors += 1
+                let step = driver.step(attempts * 1000, attempts, .None)
+                match step {
+                    .Continue { .. } => {
+                        metrics.retries_performed += 1
+                    }
+                    .Done => {
+                        metrics.requeued_batches += 1
+                        queue.requeue_front(move entries)?
+                        return .RequeuedAfterTransientError {
+                            items: total_items
+                            attempts: attempts
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs a safe retention pass between write transactions without touching queued items.
+pub fn run_retention_pass_memory(
+    mut store: MemoryStore,
+    today: crimson.core.DayKey,
+    retention_days: u32,
+) -> RetentionSummary fails { crimson.core.Error } {
+    store.exec_retention(today, retention_days)?
+}
+
+test "writer retries transient Turso failures and deduplicates ambiguous commits" {
+    let q = crimson.core.BoundedQueue.new<TelemetryBatch>(16, 4096, .Reject)?
+    let store = MemoryStore.new()
+    let day = crimson.core.DayKey.from_ymd_strict(2026, 12, 29)?
+    let batch = make_test_batch("node-w", 1, day, [1u8, 2, 3, 4])
+
+    assert q.enqueue(batch, 100) == .Admitted
+    // 1st attempt fails transiently, 2nd commits ambiguously (error returned), 3rd deduplicates!
+    store.faults.fail_next_writes = 1
+    store.faults.ambiguous_commit_next = true
+
+    let metrics = WriterMetrics.empty()
+    let outcome = flush_one_batch_memory(mut q, mut store, WriterConfig.default(), mut metrics)?
+    assert outcome == .Committed { inserted: 0, deduplicated: 1, attempts: 3 }
+    assert metrics.retries_performed == 2
+    assert metrics.transient_errors == 2
+    assert q.stats().invariants_hold()
+    assert q.stats().flushed == 1
+    assert q.stats().queued_items == 0
+    assert (store.read_partition_meta(day)?).is_some()
+}
+
+test "writer requeues batch at front when retries exhaust without silent drop" {
+    let q = crimson.core.BoundedQueue.new<TelemetryBatch>(16, 4096, .Reject)?
+    let store = MemoryStore.new()
+    let day = crimson.core.DayKey.from_ymd_strict(2026, 12, 29)?
+    assert q.enqueue(make_test_batch("node-w", 1, day, [1u8, 2]), 50) == .Admitted
+    store.faults.fail_next_writes = 10
+
+    let cfg = WriterConfig {
+        max_batch_items: 8
+        max_batch_bytes: 1024
+        max_retries: 2
+        base_backoff_ms: 10
+        max_backoff_ms: 100
+    }
+    let metrics = WriterMetrics.empty()
+    let outcome = flush_one_batch_memory(mut q, mut store, cfg, mut metrics)?
+    assert outcome == .RequeuedAfterTransientError { items: 1, attempts: 3 }
+    assert metrics.requeued_batches == 1
+    assert q.stats().invariants_hold()
+    assert q.stats().queued_items == 1
+    assert q.stats().dropped == 0
+    assert q.stats().flushed == 0
+}

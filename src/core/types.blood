@@ -15,7 +15,7 @@ pub struct SpanId {
 }
 
 /// Process-scoped monotonic batch sequence number for idempotent storage writes.
-@derive(Copy, Eq, Ord)
+@derive(Copy, Eq, Ord, Hash)
 pub struct BatchSeq {
     pub value: u64
 }

@@ -1,0 +1,274 @@
+namespace crimson.db
+
+/// Reusable per-worker scratch buffers for Zstd compression/decompression (STR-04).
+pub struct CodecScratch {
+    pub compress_scratch: std.compress.zstd.CompressScratch
+    pub decompress_scratch: std.compress.zstd.DecompressScratch
+    pub work_buf: Vec<u8>
+}
+
+pub fn CodecScratch.new() -> CodecScratch {
+    CodecScratch {
+        compress_scratch: std.compress.zstd.CompressScratch.new()
+        decompress_scratch: std.compress.zstd.DecompressScratch.new()
+        work_buf: Vec.new<u8>()
+    }
+}
+
+/// Result of adaptive payload compression (STR-04).
+pub struct EncodedPayload {
+    pub compression: Compression
+    pub bytes: Vec<u8>
+    pub raw_len: u64
+}
+
+/// Compresses `input` with Zstd using pooled scratch buffers, bypassing compression
+/// whenever the compressed frame is not strictly smaller than the raw bytes (STR-04).
+pub fn compress_adaptive(input: [u8], mut scratch: CodecScratch) -> EncodedPayload {
+    let raw_len = input.len()
+    if raw_len == 0 {
+        return EncodedPayload { compression: .None, bytes: [], raw_len: 0 }
+    }
+    scratch.work_buf.clear()
+    let written = std.compress.zstd.compress_with_scratch_into(
+        input,
+        mut scratch.compress_scratch,
+        mut scratch.work_buf,
+    )
+    if written > 0 && written < raw_len {
+        let out = Vec.with_capacity<u8>(written)
+        for i in 0..written {
+            out.push(scratch.work_buf[i])
+        }
+        EncodedPayload {
+            compression: .Zstd
+            bytes: out
+            raw_len: raw_len
+        }
+    } else {
+        EncodedPayload {
+            compression: .None
+            bytes: input.to_vec()
+            raw_len: raw_len
+        }
+    }
+}
+
+/// Decompresses a stored batch payload enforcing a strict `max_out` cap against corrupt frames.
+pub fn decompress_payload(
+    compression: Compression,
+    data: [u8],
+    raw_len: u64,
+    max_out: u64,
+    mut scratch: CodecScratch,
+) -> Vec<u8> fails { crimson.core.Error } {
+    if raw_len > max_out {
+        fail crimson.core.Error.capacity_exceeded("payload raw_len exceeds configured decompression cap")
+    }
+    match compression {
+        .None => {
+            if data.len() > max_out {
+                fail crimson.core.Error.capacity_exceeded("raw payload exceeds max_out cap")
+            }
+            data.to_vec()
+        }
+        .Zstd => {
+            scratch.work_buf.clear()
+            let written = std.compress.zstd.decompress_with_scratch_into(
+                data,
+                max_out,
+                mut scratch.decompress_scratch,
+                mut scratch.work_buf,
+            ) catch {
+                e => fail crimson.core.Error.storage("zstd decompress failed: ${std.text.show(e)}")
+            }
+            if written != raw_len {
+                fail crimson.core.Error.storage("zstd payload length mismatch against rollup raw_len")
+            }
+            let out = Vec.with_capacity<u8>(written)
+            for i in 0..written {
+                out.push(scratch.work_buf[i])
+            }
+            out
+        }
+        .Deflate => {
+            fail crimson.core.Error.storage("deflate decoding is reserved for legacy imports")
+        }
+    }
+}
+
+/// Per-batch 128-bit TraceId Bloom filter wrapper backed by `sketch.Bloom`.
+pub struct TraceBloom {
+    pub inner: sketch.Bloom
+}
+
+pub fn TraceBloom.new(expected_traces: u64, target_fpr: f64, seed: u64) -> TraceBloom fails { crimson.core.Error } {
+    let expected = if expected_traces == 0 { 16 } else { expected_traces }
+    let inner = sketch.Bloom.with_fpr(expected, target_fpr, seed) catch {
+        e => fail crimson.core.Error.invalid_input("invalid TraceBloom params: ${std.text.show(e)}")
+    }
+    TraceBloom { inner: inner }
+}
+
+pub fn TraceBloom.insert(mut f: TraceBloom, trace_id: crimson.core.TraceId) {
+    let bytes = trace_id.to_bytes()
+    f.inner.insert_bytes(bytes.view_of())
+}
+
+pub fn TraceBloom.may_contain(f: TraceBloom, trace_id: crimson.core.TraceId) -> bool {
+    let bytes = trace_id.to_bytes()
+    f.inner.contains_bytes(bytes.view_of())
+}
+
+pub fn TraceBloom.to_bytes(f: TraceBloom) -> Vec<u8> {
+    f.inner.to_bytes()
+}
+
+pub fn TraceBloom.from_bytes(bytes: [u8]) -> TraceBloom fails { crimson.core.Error } {
+    let inner = sketch.Bloom.from_bytes(bytes) catch {
+        e => fail crimson.core.Error.storage("corrupt TraceBloom bytes: ${std.text.show(e)}")
+    }
+    TraceBloom { inner: inner }
+}
+
+/// KLL latency quantile sketch wrapper backed by `sketch.Kll`.
+pub struct LatencySketch {
+    pub inner: sketch.Kll
+}
+
+pub fn LatencySketch.new(seed: u64) -> LatencySketch fails { crimson.core.Error } {
+    let inner = sketch.Kll.new(sketch.KLL_DEFAULT_K, seed) catch {
+        e => fail crimson.core.Error.invalid_input("invalid KLL sketch params: ${std.text.show(e)}")
+    }
+    LatencySketch { inner: inner }
+}
+
+pub fn LatencySketch.record_ns(mut s: LatencySketch, duration_ns: u64) fails { crimson.core.Error } {
+    s.inner.add(duration_ns.to_f64()) catch {
+        e => fail crimson.core.Error.invalid_input("failed to record latency sample: ${std.text.show(e)}")
+    }
+}
+
+pub fn LatencySketch.merge(mut s: LatencySketch, other: LatencySketch) fails { crimson.core.Error } {
+    s.inner.merge(other.inner) catch {
+        e => fail crimson.core.Error.storage("failed to merge latency sketches: ${std.text.show(e)}")
+    }
+}
+
+pub fn LatencySketch.quantile(s: LatencySketch, q: f64) -> f64 fails { crimson.core.Error } {
+    s.inner.quantile(q) catch {
+        e => fail crimson.core.Error.invalid_input("failed to compute KLL quantile: ${std.text.show(e)}")
+    }
+}
+
+pub fn LatencySketch.to_bytes(s: LatencySketch) -> Vec<u8> {
+    s.inner.to_bytes()
+}
+
+pub fn LatencySketch.from_bytes(bytes: [u8]) -> LatencySketch fails { crimson.core.Error } {
+    let inner = sketch.Kll.from_bytes(bytes) catch {
+        e => fail crimson.core.Error.storage("corrupt KLL sketch bytes: ${std.text.show(e)}")
+    }
+    LatencySketch { inner: inner }
+}
+
+/// Inverted-index posting list backed by `bitmap.Roaring64`.
+pub struct PostingBitmap {
+    pub inner: bitmap.Roaring64
+}
+
+pub fn PostingBitmap.new() -> PostingBitmap {
+    PostingBitmap { inner: bitmap.Roaring64.new() }
+}
+
+pub fn PostingBitmap.insert(mut b: PostingBitmap, batch_seq: u64) {
+    let _ = b.inner.insert(batch_seq)
+}
+
+pub fn PostingBitmap.contains(b: PostingBitmap, batch_seq: u64) -> bool {
+    b.inner.contains(batch_seq)
+}
+
+pub fn PostingBitmap.len(b: PostingBitmap) -> u64 {
+    b.inner.len()
+}
+
+pub fn PostingBitmap.encode(mut b: PostingBitmap) -> Vec<u8> {
+    let _ = b.inner.run_optimize()
+    b.inner.encode_portable()
+}
+
+pub fn PostingBitmap.decode(bytes: [u8]) -> PostingBitmap fails { crimson.core.Error } {
+    let inner = bitmap.Roaring64.decode_portable(bytes) catch {
+        e => fail crimson.core.Error.storage("corrupt Roaring64 bitmap: ${std.text.show(e)}")
+    }
+    PostingBitmap { inner: inner }
+}
+
+pub fn PostingBitmap.intersect(a: PostingBitmap, b: PostingBitmap) -> PostingBitmap {
+    PostingBitmap { inner: bitmap.Roaring64.intersection(a.inner, b.inner) }
+}
+
+pub fn PostingBitmap.union_with(a: PostingBitmap, b: PostingBitmap) -> PostingBitmap {
+    PostingBitmap { inner: bitmap.Roaring64.union(a.inner, b.inner) }
+}
+
+test "adaptive Zstd codec compresses repetitive data and bypasses tiny data" {
+    let scratch = CodecScratch.new()
+    // Tiny incompressible input should bypass compression (STR-04).
+    let tiny: Vec<u8> = [1u8, 2, 3, 4, 5]
+    let enc_tiny = compress_adaptive(tiny.view_of(), mut scratch)
+    assert enc_tiny.compression == .None
+    assert enc_tiny.bytes.len() == 5
+
+    // Highly repetitive input should compress smaller with Zstd and round-trip identically.
+    let rep = Vec.new<u8>()
+    for _ in 0..512 {
+        rep.push(65u8)
+    }
+    let enc_rep = compress_adaptive(rep.view_of(), mut scratch)
+    assert enc_rep.compression == .Zstd
+    assert enc_rep.bytes.len() < rep.len()
+
+    let dec = decompress_payload(enc_rep.compression, enc_rep.bytes.view_of(), enc_rep.raw_len, 4096, mut scratch)?
+    assert dec.len() == rep.len()
+    assert dec[0] == 65u8
+    assert dec[511] == 65u8
+}
+
+test "TraceBloom, LatencySketch, and PostingBitmap round-trip cleanly" {
+    let t1 = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+    let t2 = crimson.core.TraceId.from_hex("fedcba9876543210ffeeddccbbaa9988")?
+    let bloom = TraceBloom.new(32, 0.01, 42)?
+    bloom.insert(t1)
+    let bbytes = bloom.to_bytes()
+    let bloom2 = TraceBloom.from_bytes(bbytes.view_of())?
+    assert bloom2.may_contain(t1)
+    assert !bloom2.may_contain(t2)
+
+    let kll = LatencySketch.new(7)?
+    for i in 1..=100 {
+        kll.record_ns(i * 1000)?
+    }
+    let kbytes = kll.to_bytes()
+    let kll2 = LatencySketch.from_bytes(kbytes.view_of())?
+    let p50 = kll2.quantile(0.5)?
+    assert p50 >= 30000.0 && p50 <= 70000.0
+
+    let p1 = PostingBitmap.new()
+    p1.insert(1)
+    p1.insert(5)
+    p1.insert(9)
+    let encoded = p1.encode()
+    let p1_dec = PostingBitmap.decode(encoded.view_of())?
+    assert p1_dec.contains(1)
+    assert p1_dec.contains(5)
+    assert !p1_dec.contains(6)
+
+    let p2 = PostingBitmap.new()
+    p2.insert(5)
+    p2.insert(12)
+    let inter = PostingBitmap.intersect(p1_dec, p2)
+    assert inter.len() == 1
+    assert inter.contains(5)
+}

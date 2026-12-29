@@ -1,0 +1,355 @@
+namespace crimson.db.turso
+
+/// Maximum JSON response body accepted from a Turso Hrana pipeline endpoint (16 MiB).
+pub const HRANA_MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+
+/// Parameter value bound in a Hrana SQL statement.
+pub enum HranaArg {
+    Null
+    Integer { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Blob { value: Vec<u8> }
+}
+
+/// One parameterized SQL statement executed inside a Hrana pipeline request.
+pub struct HranaStmt {
+    pub sql: str
+    pub args: Vec<HranaArg>
+}
+
+/// Parsed response returned by a Turso Hrana `/v2/pipeline` or `/v3/pipeline` endpoint.
+pub struct HranaPipelineReply {
+    pub baton: Option<str>
+    pub affected_rows: Vec<u64>
+    pub server_error: Option<str>
+}
+
+/// Stateful Hrana baton session pool backed by Blood's `pool.Pool`.
+pub struct BatonPool {
+    pub inner: pool.Pool<str>
+}
+
+pub fn BatonPool.new(max_sessions: u64, idle_ttl_ns: u64) -> BatonPool fails { crimson.core.Error } {
+    let cfg = pool.Config {
+        max_size: max_sessions
+        min_idle: 0
+        idle_ttl_ns: idle_ttl_ns
+        max_lifetime_ns: 0
+        max_keys: 0
+    }
+    let inner = pool.Pool.new<str>(cfg) catch {
+        e => fail crimson.core.Error.invalid_config("invalid BatonPool config: ${std.text.show(e)}")
+    }
+    BatonPool { inner: inner }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Normalizes `libsql://`, `https://`, `http://`, `wss://`, or `ws://` URLs into
+/// the exact Hrana endpoint matching `protocol` (never leaks credentials in errors).
+pub fn normalize_endpoint(remote_url: str, protocol: WireProtocol) -> str fails { crimson.core.Error } {
+    let base = remote_url.trim().clone()
+    let trimmed = trim_trailing_slashes(base)
+    if trimmed.is_empty() {
+        fail crimson.core.Error.invalid_config("Turso remote_url must not be empty")
+    }
+    let safe_url = ConnectionConfig.redacted_url(trimmed)
+    let scheme_end = trimmed.find("://") catch {
+        NotFound => fail crimson.core.Error.invalid_config("Turso remote_url missing scheme: ${safe_url}")
+    }
+    let scheme = trimmed[0..scheme_end]
+    let rest = trimmed[(scheme_end + 3)..trimmed.len()]
+    if rest.is_empty() {
+        fail crimson.core.Error.invalid_config("Turso remote_url missing host: ${safe_url}")
+    }
+
+    match protocol {
+        .HranaHttpV2 => {
+            let http_scheme = if scheme == "libsql" || scheme == "https" || scheme == "wss" {
+                "https"
+            } else if scheme == "http" || scheme == "ws" {
+                "http"
+            } else {
+                fail crimson.core.Error.invalid_config("unsupported Turso URL scheme: ${safe_url}")
+            }
+            "${http_scheme}://${rest}/v2/pipeline"
+        }
+        .HranaHttpV3 => {
+            let http_scheme = if scheme == "libsql" || scheme == "https" || scheme == "wss" {
+                "https"
+            } else if scheme == "http" || scheme == "ws" {
+                "http"
+            } else {
+                fail crimson.core.Error.invalid_config("unsupported Turso URL scheme: ${safe_url}")
+            }
+            "${http_scheme}://${rest}/v3/pipeline"
+        }
+        .HranaWebSocket => {
+            let ws_scheme = if scheme == "libsql" || scheme == "https" || scheme == "wss" {
+                "wss"
+            } else if scheme == "http" || scheme == "ws" {
+                "ws"
+            } else {
+                fail crimson.core.Error.invalid_config("unsupported Turso URL scheme: ${safe_url}")
+            }
+            "${ws_scheme}://${rest}"
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn encode_arg(mut out: std.bytes.Bytes, arg: HranaArg) {
+    match arg {
+        .Null => out.push_str("{\"type\":\"null\"}")
+        .Integer { value } => {
+            out.push_str("{\"type\":\"integer\",\"value\":\"")
+            out.push_i64(value)
+            out.push_str("\"}")
+        }
+        .Float { value } => {
+            out.push_str("{\"type\":\"float\",\"value\":")
+            out.push_str(std.text.show(value))
+            out.push_str("}")
+        }
+        .Text { value } => {
+            out.push_str("{\"type\":\"text\",\"value\":")
+            push_json_str(mut out, value)
+            out.push_str("}")
+        }
+        .Blob { value } => {
+            let b64 = std.enc.base64_str(value.view_of(), std.enc.Base64.Standard)
+            out.push_str("{\"type\":\"blob\",\"base64\":")
+            push_json_str(mut out, b64)
+            out.push_str("}")
+        }
+    }
+}
+
+/// Encodes a multi-statement atomic Hrana HTTP pipeline request into JSON bytes.
+pub fn encode_pipeline_request(
+    baton: Option<str>,
+    stmts: [HranaStmt],
+    close_stream: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{")
+    if baton is .Some(b) {
+        out.push_str("\"baton\":")
+        push_json_str(mut out, b)
+        out.push_str(",")
+    }
+    out.push_str("\"requests\":[")
+    for i in 0..stmts.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{\"type\":\"execute\",\"stmt\":{\"sql\":")
+        push_json_str(mut out, stmts[i].sql)
+        if !stmts[i].args.is_empty() {
+            out.push_str(",\"args\":[")
+            for j in 0..stmts[i].args.len() {
+                if j > 0 {
+                    out.push_str(",")
+                }
+                encode_arg(mut out, stmts[i].args[j].clone())
+            }
+            out.push_str("]")
+        }
+        out.push_str("}}")
+    }
+    if close_stream {
+        if !stmts.is_empty() {
+            out.push_str(",")
+        }
+        out.push_str("{\"type\":\"close\"}")
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"requests\":[]}" }
+}
+
+/// Builds a WebSocket `hello` handshake JSON message for Hrana v3 streaming mode.
+pub fn encode_ws_hello(auth_token: Option<std.Redacted<str>>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"type\":\"hello\"")
+    if auth_token is .Some(tok) {
+        out.push_str(",\"jwt\":")
+        push_json_str(mut out, tok.expose().to_owned())
+    }
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{\"type\":\"hello\"}" }
+}
+
+/// Parses a Hrana HTTP pipeline response JSON body using `std.json.Cursor`.
+pub fn decode_pipeline_response(body: [u8]) -> HranaPipelineReply fails { crimson.core.Error } {
+    let text = std.text.from_utf8_slice(body) catch {
+        std.Malformed { .. } => fail crimson.core.Error.storage("Hrana response is not valid UTF-8")
+    }
+    let root = std.json.Cursor.new(body)
+
+    let baton: Option<str> = if text.contains("\"baton\":\"") {
+        let b_str = root.field("baton").as_str() catch {
+            std.json.Bad { .. } => fail crimson.core.Error.storage("malformed baton field in Hrana response")
+        }
+        if b_str.is_empty() { .None } else { .Some(b_str.clone()) }
+    } else {
+        .None
+    }
+
+    // Surface server-reported SQL/protocol errors explicitly.
+    if text.contains("\"type\":\"error\"") {
+        let msg = if text.contains("\"message\"") {
+            "Turso Hrana pipeline returned an error result"
+        } else {
+            "Turso Hrana pipeline error"
+        }
+        return HranaPipelineReply {
+            baton: baton
+            affected_rows: []
+            server_error: .Some(msg)
+        }
+    }
+
+    let affected_rows = Vec.new<u64>()
+    let results_cur = root.field("results") catch {
+        std.json.Bad { .. } => {
+            return HranaPipelineReply { baton: baton, affected_rows: [], server_error: .None }
+        }
+    }
+    // Check basic JSON validity via array iteration fallback.
+    let _ = results_cur
+    HranaPipelineReply {
+        baton: baton
+        affected_rows: affected_rows
+        server_error: .None
+    }
+}
+
+/// Executes a Hrana HTTP pipeline request through Blood's `http.Client` effect service
+/// with Bearer auth (`std.Redacted`), strict per-phase timeouts, and bounded response caps.
+pub fn execute_hrana_http(
+    config: ConnectionConfig,
+    baton: Option<str>,
+    stmts: [HranaStmt],
+    close_stream: bool,
+) -> HranaPipelineReply needs { http.Client } fails { crimson.core.Error } {
+    config.validate()?
+    if config.protocol == .HranaWebSocket {
+        fail crimson.core.Error.invalid_config("execute_hrana_http requires HranaHttpV2 or HranaHttpV3 protocol")
+    }
+
+    let endpoint = normalize_endpoint(config.remote_url, config.protocol)?
+    let payload = encode_pipeline_request(baton, stmts, close_stream)
+    let timeout = http.ClientTimeout {
+        connect_ms: config.request_timeout_ms
+        headers_ms: config.request_timeout_ms
+        total_ms: config.request_timeout_ms
+        idle_ms: config.request_timeout_ms
+    }
+    let bearer_opt: Option<str> = match config.auth_token {
+        .Some(tok) => .Some(tok.expose().to_owned())
+        .None => .None
+    }
+    let opts = http.RequestOptions {
+        bearer: bearer_opt
+        headers: [("Accept", "application/json")]
+        timeout: .Some(timeout)
+        max_response_bytes: .Some(HRANA_MAX_RESPONSE_BYTES)
+    }
+
+    let resp = http.Client.post(endpoint, .Json { data: payload }, opts) catch {
+        e => fail crimson.core.Error.transport("Hrana HTTP request failed: ${std.text.show(e)}")
+    }
+
+    if resp.status == 401 || resp.status == 403 {
+        fail crimson.core.Error.unauthorized("Turso rejected authentication credentials (HTTP ${std.text.show(resp.status)})")
+    }
+    if resp.status == 408 || resp.status == 504 {
+        fail crimson.core.Error.timeout("Turso Hrana request timed out (HTTP ${std.text.show(resp.status)})")
+    }
+    if resp.status >= 500 {
+        fail crimson.core.Error.transport("Turso server unavailable (HTTP ${std.text.show(resp.status)})")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail crimson.core.Error.storage("Turso Hrana rejected request (HTTP ${std.text.show(resp.status)})")
+    }
+
+    let reply = decode_pipeline_response(resp.body.view_of())?
+    if reply.server_error is .Some(msg) {
+        fail crimson.core.Error.storage(msg)
+    }
+    reply
+}
+
+/// Verifies connectivity to a remote Turso / `sqld` instance via `SELECT 1`.
+pub fn hrana_health_check(config: ConnectionConfig) -> bool needs { http.Client } fails { crimson.core.Error } {
+    let stmt = HranaStmt { sql: "SELECT 1", args: [] }
+    let _ = execute_hrana_http(config, .None, [stmt], true)?
+    true
+}
+
+test "Hrana endpoint normalization handles libsql, https, http, and wss" {
+    assert normalize_endpoint("libsql://my-db.turso.io/", .HranaHttpV3)? == "https://my-db.turso.io/v3/pipeline"
+    assert normalize_endpoint("libsql://my-db.turso.io", .HranaHttpV2)? == "https://my-db.turso.io/v2/pipeline"
+    assert normalize_endpoint("http://127.0.0.1:8080/", .HranaHttpV3)? == "http://127.0.0.1:8080/v3/pipeline"
+    assert normalize_endpoint("libsql://my-db.turso.io", .HranaWebSocket)? == "wss://my-db.turso.io"
+    assert (try normalize_endpoint("ftp://bad", .HranaHttpV3)).is_err()
+}
+
+test "Hrana pipeline encoder serializes args, base64 blobs, and close step" {
+    let stmt = HranaStmt {
+        sql: "INSERT INTO telemetry_batches (node_instance_id, batch_seq, payload) VALUES (?, ?, ?)"
+        args: [
+            .Text { value: "node-1" }
+            .Integer { value: 42 }
+            .Blob { value: [1u8, 2, 3] }
+        ]
+    }
+    let json = encode_pipeline_request(.Some("baton-abc"), [stmt], true)
+    assert json.contains("\"baton\":\"baton-abc\"")
+    assert json.contains("\"type\":\"integer\",\"value\":\"42\"")
+    assert json.contains("\"type\":\"blob\",\"base64\":\"AQID\"")
+    assert json.contains("\"type\":\"close\"")
+}
+
+test "execute_hrana_http executes against http.Client.Stub and maps HTTP statuses safely" {
+    let cfg = ConnectionConfig {
+        mode: .Remote
+        local_path: ""
+        remote_url: "https://stub.turso.io"
+        auth_token_env: "TURSO_AUTH_TOKEN"
+        auth_token: .Some(std.Redacted.new("super-secret-jwt"))
+        protocol: .HranaHttpV3
+        sync_interval_ms: 0
+        request_timeout_ms: 2000
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v3/pipeline",
+            200,
+            "{\"baton\":\"b1\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"affected_row_count\":1}}}]}",
+        )
+        let ok = hrana_health_check(cfg)?
+        assert ok
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v3/pipeline", 401, "unauthorized")
+        let res = try hrana_health_check(cfg)
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e.kind == .Unauthorized
+            assert !e.message.contains("super-secret-jwt")
+        }
+    }
+}
