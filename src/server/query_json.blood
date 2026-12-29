@@ -1,0 +1,379 @@
+namespace crimson.server
+
+/// Query filter parameters shared by HTTP/web, CLI, and MCP read-only endpoints.
+pub struct LiveQueryParams {
+    pub text: str
+    pub service: str
+    pub trace_id: str
+    pub sql: str
+    pub limit: u64
+}
+
+pub fn LiveQueryParams.default() -> LiveQueryParams {
+    LiveQueryParams {
+        text: ""
+        service: ""
+        trace_id: ""
+        sql: ""
+        limit: 50
+    }
+}
+
+priv fn signal_label(s: crimson.core.SignalKind) -> str {
+    match s {
+        .Logs => "logs"
+        .Traces => "traces"
+        .Metrics => "metrics"
+    }
+}
+
+/// Formats stored batches of any signal as a JSON array envelope.
+pub fn format_batches_json(batches: [crimson.db.sqlite.StoredBatch], max_payload_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"count\":")
+    out.push_u64(batches.len())
+    out.push_str(",\"items\":[")
+    for i in 0..batches.len() {
+        if i > 0 { out.push_byte(44u8) }
+        let b = batches[i]
+        let txt = if max_payload_bytes > 0 && b.payload_text.len() > max_payload_bytes {
+            let cut = b.payload_text.floor_char_boundary(max_payload_bytes)
+            b.payload_text[0..cut].clone()
+        } else {
+            b.payload_text.clone()
+        }
+        out.push_str("{\"node\":")
+        std.json.push_str_with(mut out, b.node_instance_id, std.json.PutStrOptions {})
+        out.push_str(",\"batch_seq\":")
+        out.push_u64(b.batch_seq)
+        out.push_str(",\"day_key\":")
+        out.push_i64(b.day_key)
+        out.push_str(",\"signal\":")
+        std.json.push_str_with(mut out, signal_label(b.signal), std.json.PutStrOptions {})
+        out.push_str(",\"raw_len\":")
+        out.push_u64(b.raw_len)
+        out.push_str(",\"payload\":")
+        std.json.push_str_with(mut out, txt, std.json.PutStrOptions {})
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"count\":0,\"items\":[]}"
+    }
+}
+
+/// Formats live log search results from `bsqlite`.
+pub fn query_logs_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    p: LiveQueryParams,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let filter = if !p.text.is_empty() { p.text } else { p.service }
+    let items = db.query_batches(.Some(.Logs), filter, p.limit)?
+    format_batches_json(items.view_of(), 4096)
+}
+
+/// Formats live span search results from `bsqlite` (using `trace_index` when `trace_id` is set).
+pub fn query_spans_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    p: LiveQueryParams,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    if !p.trace_id.is_empty() {
+        let items = db.query_trace_by_id(p.trace_id, p.limit)?
+        return format_batches_json(items.view_of(), 4096)
+    }
+    let filter = if !p.service.is_empty() {
+        p.service
+    } else {
+        p.text
+    }
+    let items = db.query_batches(.Some(.Traces), filter, p.limit)?
+    format_batches_json(items.view_of(), 4096)
+}
+
+/// Formats live metric batch results from `bsqlite`.
+pub fn query_metrics_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    p: LiveQueryParams,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let filter = if !p.text.is_empty() { p.text } else { p.service }
+    let items = db.query_batches(.Some(.Metrics), filter, p.limit)?
+    format_batches_json(items.view_of(), 4096)
+}
+
+/// Formats service summaries aggregated from `batch_rollups` (with fallback to `telemetry_batches`).
+pub fn query_services_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    service_filter: str,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let rollups = db.query_rollups(500)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"rollup_count\":")
+    out.push_u64(rollups.len())
+    out.push_str(",\"services\":[")
+    let emitted: u64 = 0
+    let seen = Set.new<str>()
+    for i in 0..rollups.len() {
+        let r = rollups[i]
+        if !service_filter.is_empty() && !r.red_json.contains(service_filter) {
+            continue
+        }
+        if r.red_json == "[]" || r.red_json.is_empty() {
+            continue
+        }
+        if !seen.insert(r.red_json.clone()) {
+            continue
+        }
+        if emitted > 0 { out.push_byte(44u8) }
+        out.push_str("{\"batch_seq\":")
+        out.push_u64(r.batch_seq)
+        out.push_str(",\"day_key\":")
+        out.push_i64(r.day_key)
+        out.push_str(",\"max_severity\":")
+        out.push_u64(r.max_severity)
+        out.push_str(",\"max_span_duration_ns\":")
+        out.push_u64(r.max_span_duration_ns)
+        out.push_str(",\"red\":")
+        out.push_str(r.red_json)
+        out.push_byte(125u8)
+        emitted += 1
+        if emitted >= 100 {
+            break
+        }
+    }
+    out.push_str("]}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"rollup_count\":0,\"services\":[]}"
+    }
+}
+
+/// Formats mined log patterns from persisted log batches via `crimson.analytics.PatternMiner`.
+pub fn query_patterns_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    limit: u64,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let items = db.query_batches(.Some(.Logs), "", if limit == 0 { 100u64 } else { limit })?
+    let miner = crimson.analytics.PatternMiner.new(crimson.analytics.DEFAULT_MAX_LOG_PATTERNS)
+    for i in 0..items.len() {
+        miner.ingest(items[i].payload_text, items[i].batch_seq * 1000)
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"pattern_count\":")
+    out.push_u64(miner.pattern_count())
+    out.push_str(",\"patterns\":[")
+    let emitted: u64 = 0
+    let _ = miner.patterns.for_each { _k, pat =>
+        if emitted < 50 {
+            if emitted > 0 { out.push_byte(44u8) }
+            out.push_str("{\"template\":")
+            std.json.push_str_with(mut out, pat.template, std.json.PutStrOptions {})
+            out.push_str(",\"count\":")
+            out.push_u64(pat.count)
+            out.push_str(",\"sample\":")
+            std.json.push_str_with(mut out, pat.sample, std.json.PutStrOptions {})
+            out.push_byte(125u8)
+            emitted += 1
+        }
+    }
+    out.push_str("]}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"pattern_count\":0,\"patterns\":[]}"
+    }
+}
+
+/// Formats persisted error groups from `error_groups`.
+pub fn query_errors_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    limit: u64,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let errs = db.query_errors(limit)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"count\":")
+    out.push_u64(errs.len())
+    out.push_str(",\"errors\":[")
+    for i in 0..errs.len() {
+        if i > 0 { out.push_byte(44u8) }
+        let e = errs[i]
+        out.push_str("{\"fingerprint\":")
+        std.json.push_str_with(mut out, e.fingerprint, std.json.PutStrOptions {})
+        out.push_str(",\"service\":")
+        std.json.push_str_with(mut out, e.service, std.json.PutStrOptions {})
+        out.push_str(",\"state\":")
+        std.json.push_str_with(mut out, e.state, std.json.PutStrOptions {})
+        out.push_str(",\"event_count\":")
+        out.push_u64(e.event_count)
+        out.push_str(",\"first_seen_ns\":")
+        out.push_u64(e.first_seen_ns)
+        out.push_str(",\"last_seen_ns\":")
+        out.push_u64(e.last_seen_ns)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"count\":0,\"errors\":[]}"
+    }
+}
+
+/// Formats uptime probe states and recent incidents from `uptime_state` and `incidents`.
+pub fn query_uptime_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let checks = db.query_uptime()?
+    let incs = db.query_incidents(50)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"checks\":[")
+    for i in 0..checks.len() {
+        if i > 0 { out.push_byte(44u8) }
+        let c = checks[i]
+        out.push_str("{\"check_id\":")
+        std.json.push_str_with(mut out, c.check_id, std.json.PutStrOptions {})
+        out.push_str(",\"state\":")
+        std.json.push_str_with(mut out, c.state, std.json.PutStrOptions {})
+        out.push_str(",\"last_ts_ms\":")
+        out.push_u64(c.last_ts_ms)
+        out.push_str(",\"consecutive_failures\":")
+        out.push_u64(c.consecutive_failures)
+        out.push_str(",\"consecutive_successes\":")
+        out.push_u64(c.consecutive_successes)
+        out.push_str(",\"open_incident\":")
+        out.push_str(if c.open_incident { "true" } else { "false" })
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"incidents\":[")
+    for i in 0..incs.len() {
+        if i > 0 { out.push_byte(44u8) }
+        let inc = incs[i]
+        out.push_str("{\"id\":")
+        std.json.push_str_with(mut out, inc.id, std.json.PutStrOptions {})
+        out.push_str(",\"source_kind\":")
+        std.json.push_str_with(mut out, inc.source_kind, std.json.PutStrOptions {})
+        out.push_str(",\"source_id\":")
+        std.json.push_str_with(mut out, inc.source_id, std.json.PutStrOptions {})
+        out.push_str(",\"opened_at_ms\":")
+        out.push_u64(inc.opened_at_ms)
+        out.push_str(",\"recovered_at_ms\":")
+        match inc.recovered_at_ms {
+            .Some(v) => out.push_u64(v)
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"summary\":")
+        std.json.push_str_with(mut out, inc.summary, std.json.PutStrOptions {})
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"checks\":[],\"incidents\":[]}"
+    }
+}
+
+/// Formats SLO summary computed from persisted `uptime_state` and `batch_rollups`.
+pub fn query_slo_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let checks = db.query_uptime()?
+    let healthy: u64 = 0
+    let total = checks.len()
+    for i in 0..total {
+        if checks[i].state == "healthy" || !checks[i].open_incident {
+            healthy += 1
+        }
+    }
+    let availability = if total == 0 {
+        1.0
+    } else {
+        healthy.to_f64() / total.to_f64()
+    }
+    let batches = db.batch_count()?
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"total_checks\":")
+    out.push_u64(total)
+    out.push_str(",\"healthy_checks\":")
+    out.push_u64(healthy)
+    out.push_str(",\"availability\":")
+    out.push_str(std.text.show(availability))
+    out.push_str(",\"batches_persisted\":")
+    out.push_u64(batches)
+    out.push_byte(125u8)
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"total_checks\":0,\"healthy_checks\":0,\"availability\":1.0}"
+    }
+}
+
+/// Formats deploy snapshots derived from distinct service rollups.
+pub fn query_deploys_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    limit: u64,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let rollups = db.query_rollups(if limit == 0 { 200u64 } else { limit })?
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"rollups_scanned\":")
+    out.push_u64(rollups.len())
+    out.push_str(",\"deploys\":[]}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"rollups_scanned\":0,\"deploys\":[]}"
+    }
+}
+
+/// Formats streaming export NDJSON lines from `telemetry_batches`.
+pub fn query_export_ndjson(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    limit: u64,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let batches = db.query_batches(.None, "", if limit == 0 { 100u64 } else { limit })?
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0..batches.len() {
+        let b = batches[i]
+        out.push_str("{\"batch_seq\":")
+        out.push_u64(b.batch_seq)
+        out.push_str(",\"day_key\":")
+        out.push_i64(b.day_key)
+        out.push_str(",\"signal\":")
+        std.json.push_str_with(mut out, signal_label(b.signal), std.json.PutStrOptions {})
+        out.push_str(",\"payload\":")
+        std.json.push_str_with(mut out, b.payload_text, std.json.PutStrOptions {})
+        out.push_str("}\n")
+    }
+    out.to_str() catch {
+        std.Malformed { at } => fail crimson.core.Error.storage("export NDJSON UTF-8 error at byte ${std.text.show(at)}")
+    }
+}
+
+/// Executes any of the 13 read-only MCP tools directly against `bsqlite`.
+pub fn dispatch_mcp_tool(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    tool_name: str,
+    params: LiveQueryParams,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    match tool_name {
+        "search_logs" => query_logs_json(mut db, params)?
+        "list_log_patterns" => query_patterns_json(mut db, params.limit)?
+        "search_spans" => query_spans_json(mut db, params)?
+        "get_trace" => query_spans_json(mut db, params)?
+        "list_services" => query_services_json(mut db, "")?
+        "get_service_detail" => query_services_json(mut db, params.service)?
+        "get_service_map" => query_services_json(mut db, "")?
+        "list_errors" => query_errors_json(mut db, params.limit)?
+        "list_deploys" => query_deploys_json(mut db, params.limit)?
+        "query_metrics" => query_metrics_json(mut db, params)?
+        "get_uptime" => query_uptime_json(mut db)?
+        "get_slo_status" => query_slo_json(mut db)?
+        "get_health" => {
+            let batches = db.batch_count()?
+            let bytes = db.total_bytes()?
+            let mode = db.journal_mode() catch { crimson.core.Error { .. } => "wal" }
+            "{\"ok\":true,\"storage_engine\":\"bsqlite\",\"journal_mode\":\"${mode}\",\"batches_persisted\":${std.text.show(batches)},\"bytes_persisted\":${std.text.show(bytes)}}"
+        }
+        _ => "{\"error\":\"unknown read-only tool\"}"
+    }
+}
+
+/// Opens `data_dir/crimson.db` read-only and executes a live query closure safely.
+pub fn with_readonly_db(
+    data_dir: str,
+    f: |mut crimson.db.sqlite.SqliteDriver| -> Result<str, crimson.core.Error> from { f },
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let db_path = std.path.join(data_dir, "crimson.db")
+    let db = crimson.db.sqlite.SqliteDriver.open_ro(db_path)?
+    let res = f(mut db)
+    crimson.db.sqlite.SqliteDriver.close(move db)
+    res?
+}

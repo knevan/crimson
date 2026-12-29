@@ -71,6 +71,32 @@ pub fn DayKey.from_epoch_days(z_in: i64) -> DayKey fails { Error } {
     }
 }
 
+/// Converts a Unix wall-clock timestamp in nanoseconds to a UTC `DayKey`.
+pub fn DayKey.from_wall_ns(wall_ns: i64) -> DayKey fails { Error } {
+    let day_ns: i64 = 86_400_000_000_000
+    let epoch_days = if wall_ns >= 0 {
+        wall_ns / day_ns
+    } else {
+        (wall_ns - day_ns + 1) / day_ns
+    }
+    DayKey.from_epoch_days(epoch_days)?
+}
+
+/// Formats a `DayKey` as ISO-8601 `"YYYY-MM-DD"`.
+pub fn DayKey.format_iso(d: DayKey) -> str {
+    let out = std.bytes.Bytes.with_capacity(10)
+    out.push_u64(d.year.to_u64())
+    out.push_byte(45u8)
+    if d.month < 10 { out.push_byte(48u8) }
+    out.push_u64(d.month.to_u64())
+    out.push_byte(45u8)
+    if d.day < 10 { out.push_byte(48u8) }
+    out.push_u64(d.day.to_u64())
+    out.to_str() catch {
+        std.Malformed { .. } => "1970-01-01"
+    }
+}
+
 /// Binary search over a sorted ascending slice of `DayKey` values.
 /// Returns the first index where `days[idx] >= target`, or `days.len()` if all are smaller.
 pub fn bisect_day_lower_bound(days: [DayKey], target: DayKey) -> u64 {

@@ -1,0 +1,594 @@
+namespace crimson.server
+
+/// Outcome of executing a single active HTTP/HTTPS uptime probe.
+pub struct ProbeRunOutcome {
+    pub check_id: str
+    pub ok: bool
+    pub status: u16
+    pub latency_ms: u64
+    pub detail: str
+}
+
+/// Live state for the config-driven active probe scheduler, Prometheus scraper,
+/// alert evaluator, quiet-hours suppressor, and sanitized notification outbox.
+pub struct MonitorState {
+    pub probe_scheds: Vec<crimson.probe.ProbeScheduleState>
+    pub probe_fails: Vec<u32>
+    pub probe_oks: Vec<u32>
+    pub probe_open_inc: Vec<bool>
+    pub scrape_scheds: Vec<crimson.probe.ProbeScheduleState>
+    pub outbox: crimson.rules.OutboxQueue
+    pub webhook_url: Option<str>
+    pub webhook_channel: crimson.rules.ChannelKind
+    pub allow_http: bool
+    pub allow_private_ips: bool
+}
+
+pub fn MonitorState.from_config(
+    cfg: crimson.config.Config,
+    now_ms: u64,
+    webhook_url: Option<str>,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> MonitorState fails { crimson.core.Error } {
+    let probe_scheds = Vec.with_capacity<crimson.probe.ProbeScheduleState>(cfg.uptime_checks.len())
+    let probe_fails = Vec.with_capacity<u32>(cfg.uptime_checks.len())
+    let probe_oks = Vec.with_capacity<u32>(cfg.uptime_checks.len())
+    let probe_open_inc = Vec.with_capacity<bool>(cfg.uptime_checks.len())
+    for i in 0..cfg.uptime_checks.len() {
+        let chk = cfg.uptime_checks[i]
+        probe_scheds.push(crimson.probe.ProbeScheduleState.new(chk.interval_ms, now_ms)?)
+        probe_fails.push(0)
+        probe_oks.push(0)
+        probe_open_inc.push(false)
+    }
+    let scrape_scheds = Vec.with_capacity<crimson.probe.ProbeScheduleState>(cfg.scrape_targets.len())
+    for i in 0..cfg.scrape_targets.len() {
+        let tgt = cfg.scrape_targets[i]
+        scrape_scheds.push(crimson.probe.ProbeScheduleState.new(tgt.interval_ms, now_ms)?)
+    }
+    let outbox = crimson.rules.OutboxQueue.new(256, 3_600_000)?
+    MonitorState {
+        probe_scheds: probe_scheds
+        probe_fails: probe_fails
+        probe_oks: probe_oks
+        probe_open_inc: probe_open_inc
+        scrape_scheds: scrape_scheds
+        outbox: outbox
+        webhook_url: webhook_url.clone()
+        webhook_channel: .WebhookJson
+        allow_http: allow_http
+        allow_private_ips: allow_private_ips
+    }
+}
+
+priv fn utc_minute_of_day(wall_ms: u64) -> u16 {
+    let sec_of_day = (wall_ms / 1000) % 86400
+    (sec_of_day / 60).to_u16()
+}
+
+priv fn any_quiet_hours_active(cfg: crimson.config.Config, wall_ms: u64) -> bool {
+    if cfg.quiet_hours.is_empty() {
+        return false
+    }
+    let min = utc_minute_of_day(wall_ms)
+    for i in 0..cfg.quiet_hours.len() {
+        if cfg.quiet_hours[i].is_active_at(min) {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies fail/recover thresholds and quiet-hours suppression to one completed probe outcome,
+/// enqueuing a deduplicated outbox notification on `Healthy -> Down` or `Down -> Recovered`.
+pub fn MonitorState.record_probe_outcome(
+    mut st: MonitorState,
+    idx: u64,
+    cfg: crimson.config.Config,
+    outcome: ProbeRunOutcome,
+    wall_ms: u64,
+) -> Option<crimson.db.sqlite.StoredIncident> {
+    if idx >= st.probe_fails.len() || idx >= cfg.uptime_checks.len() {
+        return .None
+    }
+    let chk = cfg.uptime_checks[idx]
+    let quiet = any_quiet_hours_active(cfg, wall_ms)
+    if outcome.ok {
+        st.probe_fails[idx] = 0
+        st.probe_oks[idx] = st.probe_oks[idx] + 1
+        if st.probe_open_inc[idx] && st.probe_oks[idx] >= chk.recover_threshold {
+            st.probe_open_inc[idx] = false
+            let inc_id = "probe:${outcome.check_id}:${std.text.show(wall_ms)}"
+            if !quiet && st.webhook_url.is_some() {
+                let _ = st.outbox.enqueue(crimson.rules.OutboxEntry {
+                    incident_id: inc_id.clone()
+                    destination_id: "default"
+                    channel: st.webhook_channel
+                    title: "Recovered: ${outcome.check_id}"
+                    summary: "status=${std.text.show(outcome.status)} latency_ms=${std.text.show(outcome.latency_ms)}"
+                    created_ms: wall_ms
+                    next_attempt_ms: wall_ms
+                    attempts: 0
+                })
+            }
+            return .Some(crimson.db.sqlite.StoredIncident {
+                id: inc_id
+                source_kind: "probe"
+                source_id: outcome.check_id.clone()
+                opened_at_ms: wall_ms
+                recovered_at_ms: .Some(wall_ms)
+                summary: "probe recovered (${outcome.detail})"
+            })
+        }
+        return .None
+    }
+    st.probe_oks[idx] = 0
+    st.probe_fails[idx] = st.probe_fails[idx] + 1
+    if !st.probe_open_inc[idx] && st.probe_fails[idx] >= chk.fail_threshold {
+        st.probe_open_inc[idx] = true
+        let inc_id = "probe:${outcome.check_id}:${std.text.show(wall_ms)}"
+        if !quiet && st.webhook_url.is_some() {
+            let _ = st.outbox.enqueue(crimson.rules.OutboxEntry {
+                incident_id: inc_id.clone()
+                destination_id: "default"
+                channel: st.webhook_channel
+                title: "Down: ${outcome.check_id}"
+                summary: outcome.detail.clone()
+                created_ms: wall_ms
+                next_attempt_ms: wall_ms
+                attempts: 0
+            })
+        }
+        return .Some(crimson.db.sqlite.StoredIncident {
+            id: inc_id
+            source_kind: "probe"
+            source_id: outcome.check_id.clone()
+            opened_at_ms: wall_ms
+            recovered_at_ms: .None
+            summary: outcome.detail.clone()
+        })
+    }
+    .None
+}
+
+/// Evaluates an alert rule against a live metric value and enqueues a deduplicated notification
+/// if firing outside quiet hours.
+pub fn MonitorState.evaluate_alert_rule(
+    mut st: MonitorState,
+    cfg: crimson.config.Config,
+    rule: crimson.config.AlertRuleConfig,
+    observed_value: Option<f64>,
+    wall_ms: u64,
+) -> bool {
+    if !rule.enabled {
+        return false
+    }
+    let verdict = crimson.rules.evaluate_metric_threshold(observed_value, rule.threshold, false)
+    if verdict is .Firing { severity_score } {
+        if any_quiet_hours_active(cfg, wall_ms) || st.webhook_url.is_none() {
+            return true
+        }
+        let hour_bucket = wall_ms / 3_600_000
+        let inc_id = "rule:${rule.id}:${std.text.show(hour_bucket)}"
+        let _ = st.outbox.enqueue(crimson.rules.OutboxEntry {
+            incident_id: inc_id
+            destination_id: "default"
+            channel: st.webhook_channel
+            title: "Alert ${rule.id} (${rule.service})"
+            summary: "metric=${rule.metric} severity=${std.text.show(severity_score)}"
+            created_ms: wall_ms
+            next_attempt_ms: wall_ms
+            attempts: 0
+        })
+        return true
+    }
+    false
+}
+
+/// Executes one live HTTP/HTTPS uptime probe with fail-closed SSRF protection and strict timeouts.
+pub fn run_http_probe_once(
+    check_id: str,
+    target_url: str,
+    timeout_ms: u64,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> ProbeRunOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let t0 = std.sys.Clock.now() / 1_000_000
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: allow_http
+        allow_private_ips: allow_private_ips
+    }
+    let eff_timeout = if timeout_ms == 0 { 5000u64 } else { timeout_ms }
+    let opts = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: eff_timeout
+            headers_ms: eff_timeout
+            total_ms: eff_timeout
+            idle_ms: eff_timeout
+        })
+        max_response_bytes: .Some(256 * 1024)
+    }
+    let res = provide { http.DnsLookup } {
+        provide { http.ClientFetch(fetch_cfg) } {
+            try http.Client.get(target_url, opts)
+        }
+    }
+    let t1 = std.sys.Clock.now() / 1_000_000
+    let latency = if t1 >= t0 { t1 - t0 } else { 0 }
+    match res {
+        .Ok(resp) => {
+            let body = resp.text() catch { _ => "" }
+            let eval = crimson.probe.evaluate_http_probe(
+                resp.status,
+                body,
+                [],
+                crimson.probe.HttpProbeAssertion.default_2xx(),
+            )
+            match eval {
+                .Ok(()) => ProbeRunOutcome {
+                    check_id: check_id.clone()
+                    ok: true
+                    status: resp.status
+                    latency_ms: latency
+                    detail: "ok"
+                }
+                .Err(e) => ProbeRunOutcome {
+                    check_id: check_id.clone()
+                    ok: false
+                    status: resp.status
+                    latency_ms: latency
+                    detail: e.message
+                }
+            }
+        }
+        .Err(err) => ProbeRunOutcome {
+            check_id: check_id.clone()
+            ok: false
+            status: 0
+            latency_ms: latency
+            detail: err.describe()
+        }
+    }
+}
+
+/// Scrapes one Prometheus `/metrics` endpoint with size caps and synthetic `up`/`scrape_duration_seconds`.
+pub fn scrape_prom_target_once(
+    target_url: str,
+    timeout_ms: u64,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> crimson.probe.ScrapeResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let t0 = std.sys.Clock.now() / 1_000_000
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: allow_http
+        allow_private_ips: allow_private_ips
+    }
+    let eff_timeout = if timeout_ms == 0 { 5000u64 } else { timeout_ms }
+    let opts = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: eff_timeout
+            headers_ms: eff_timeout
+            total_ms: eff_timeout
+            idle_ms: eff_timeout
+        })
+        max_response_bytes: .Some(crimson.probe.DEFAULT_SCRAPE_MAX_BYTES)
+    }
+    let res = provide { http.DnsLookup } {
+        provide { http.ClientFetch(fetch_cfg) } {
+            try http.Client.get(target_url, opts)
+        }
+    }
+    let t1 = std.sys.Clock.now() / 1_000_000
+    let dur = if t1 >= t0 { t1 - t0 } else { 0 }
+    match res {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 {
+                return crimson.probe.failed_scrape_result(dur)
+            }
+            let text = resp.text() catch { _ => return crimson.probe.failed_scrape_result(dur) }
+            crimson.probe.parse_prometheus_text(text, crimson.probe.DEFAULT_SCRAPE_MAX_BYTES, dur) catch {
+                crimson.core.Error { .. } => crimson.probe.failed_scrape_result(dur)
+            }
+        }
+        .Err(_) => crimson.probe.failed_scrape_result(dur)
+    }
+}
+
+/// Sends one sanitized outbox notification payload via HTTP POST with strict timeout & SSRF guard.
+pub fn dispatch_outbox_http_once(
+    url: str,
+    entry: crimson.rules.OutboxEntry,
+    timeout_ms: u64,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let payload = crimson.rules.format_channel_payload(entry)
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: allow_http
+        allow_private_ips: allow_private_ips
+    }
+    let eff_timeout = if timeout_ms == 0 { 5000u64 } else { timeout_ms }
+    let opts = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: eff_timeout
+            headers_ms: eff_timeout
+            total_ms: eff_timeout
+            idle_ms: eff_timeout
+        })
+        max_response_bytes: .Some(65_536)
+    }
+    let res = provide { http.DnsLookup } {
+        provide { http.ClientFetch(fetch_cfg) } {
+            try http.Client.post(url, .Json { data: payload }, opts)
+        }
+    }
+    match res {
+        .Ok(resp) => resp.status >= 200 && resp.status < 300
+        .Err(_) => false
+    }
+}
+
+/// Drains due entries from `st.outbox` with exponential backoff on transient webhook errors.
+pub fn MonitorState.flush_outbox(
+    mut st: MonitorState,
+    now_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let _ = st.outbox.prune_expired(now_ms)
+    let .Some(url) = st.webhook_url else {
+        return 0
+    }
+    if st.outbox.entries.is_empty() {
+        return 0
+    }
+    let sent: u64 = 0
+    let kept: Vec<crimson.rules.OutboxEntry> = []
+    for i in 0..st.outbox.entries.len() {
+        let e = st.outbox.entries[i].clone()
+        if e.next_attempt_ms > now_ms {
+            kept.push(e)
+            continue
+        }
+        let ok = dispatch_outbox_http_once(url, e, 5000, st.allow_http, st.allow_private_ips)
+        if ok {
+            sent += 1
+        } else if e.attempts < 5 {
+            let next_att = e.attempts + 1
+            let backoff_ms = std.num.min(1000u64 << next_att, 60_000u64)
+            kept.push(crimson.rules.OutboxEntry {
+                incident_id: e.incident_id
+                destination_id: e.destination_id
+                channel: e.channel
+                title: e.title
+                summary: e.summary
+                created_ms: e.created_ms
+                next_attempt_ms: now_ms + backoff_ms
+                attempts: next_att
+            })
+        }
+    }
+    st.outbox.entries = kept
+    sent
+}
+
+/// Linear bundle transferred to the background monitor task via a `Channel`.
+pub linear struct MonitorLaunchSpec {
+    pub cfg: crimson.config.Config
+    pub webhook_url: Option<str>
+    pub allow_http: bool
+    pub allow_private_ips: bool
+    pub hb_tx: std.sync.Sink<HeartbeatEvent>
+    pub scrape_tx: std.sync.Sink<crimson.db.TelemetryBatch>
+    pub flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>
+    pub flush_errors: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn MonitorLaunchSpec.release(move sp: MonitorLaunchSpec) {
+    let MonitorLaunchSpec {
+        cfg: _,
+        webhook_url: _,
+        allow_http: _,
+        allow_private_ips: _,
+        hb_tx,
+        scrape_tx,
+        flushed_batches,
+        flush_errors,
+    } = move sp
+    std.sync.Sink.release(move hb_tx)
+    std.sync.Sink.release(move scrape_tx)
+    std.sync.Shared.release_atomic(move flushed_batches)
+    std.sync.Shared.release_atomic(move flush_errors)
+}
+
+/// Runs the live config-driven active probe scheduler, Prometheus scraper, and webhook
+/// outbox dispatcher loop until `stop_flag` is set or `hb_tx` closes.
+pub fn run_monitor_loop(
+    cfg: crimson.config.Config,
+    webhook_url: Option<str>,
+    allow_http: bool,
+    allow_private_ips: bool,
+    move hb_tx: std.sync.Sink<HeartbeatEvent>,
+    move scrape_tx: std.sync.Sink<crimson.db.TelemetryBatch>,
+    move flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
+    move flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let st = MonitorState.from_config(cfg, start_ms, webhook_url, allow_http, allow_private_ips) catch {
+        crimson.core.Error { .. } => {
+            std.sync.Sink.release(move hb_tx)
+            std.sync.Sink.release(move scrape_tx)
+            std.sync.Shared.release_atomic(move flushed_batches)
+            std.sync.Shared.release_atomic(move flush_errors)
+            return
+        }
+    }
+    let scrape_seq: u64 = 1
+    let last_alert_ms: u64 = 0
+    let comp_scratch = crimson.db.CodecScratch.new()
+
+    loop {
+        if stop_flag.value.load(.Acquire) {
+            break
+        }
+        let now_mono = std.sys.Clock.now() / 1_000_000
+        let now_wall_ms = current_wall_ns_u64() / 1_000_000
+
+        // 1. Active HTTP/HTTPS uptime probes (never backfills missed ticks, no overlap).
+        for i in 0..cfg.uptime_checks.len() {
+            if stop_flag.value.load(.Acquire) {
+                break
+            }
+            if st.probe_scheds[i].try_start(now_mono) {
+                let chk = cfg.uptime_checks[i]
+                let outcome = run_http_probe_once(chk.id, chk.target, chk.timeout_ms, allow_http, allow_private_ips)
+                let end_mono = std.sys.Clock.now() / 1_000_000
+                st.probe_scheds[i].complete(end_mono)
+                let _ = st.record_probe_outcome(i, cfg, outcome, now_wall_ms)
+                let ev = HeartbeatEvent {
+                    check_id: chk.id.clone()
+                    ok: outcome.ok
+                    ts_ms: now_wall_ms
+                }
+                let _ = hb_tx.try_send(move ev)
+            }
+        }
+
+        // 2. Active Prometheus `/metrics` scrapes persisted as canonical Metric batches.
+        for i in 0..cfg.scrape_targets.len() {
+            if stop_flag.value.load(.Acquire) {
+                break
+            }
+            if st.scrape_scheds[i].try_start(now_mono) {
+                let tgt = cfg.scrape_targets[i]
+                let sres = scrape_prom_target_once(tgt.url, tgt.timeout_ms, allow_http, allow_private_ips)
+                let end_mono = std.sys.Clock.now() / 1_000_000
+                st.scrape_scheds[i].complete(end_mono)
+                let json = "{\"target\":\"${tgt.id}\",\"up\":${if sres.up { "true" } else { "false" }},\"samples\":${std.text.show(sres.samples.len())},\"scrape_duration_seconds\":${std.text.show(sres.scrape_duration_seconds)}}"
+                let raw: [u8] = json
+                let comp = crimson.db.compress_adaptive(raw, mut comp_scratch)
+                let today = current_utc_day_key()
+                let batch = crimson.db.TelemetryBatch {
+                    id: crimson.db.BatchId {
+                        node_instance_id: "scraper"
+                        batch_seq: crimson.core.BatchSeq { value: scrape_seq }
+                    }
+                    day: today
+                    signal: .Metrics
+                    schema_version: crimson.db.CURRENT_SCHEMA_VERSION
+                    compression: comp.compression
+                    payload: comp.bytes
+                    raw_len: comp.raw_len
+                    rollup: crimson.db.BatchRollup {
+                        min_received_ns: crimson.core.TimestampNs { raw: now_wall_ms * 1_000_000 }
+                        max_received_ns: crimson.core.TimestampNs { raw: now_wall_ms * 1_000_000 }
+                        max_severity: if sres.up { .Info } else { .Warn }
+                        max_span_duration_ns: 0
+                        red: []
+                        latency_kll_bytes: []
+                    }
+                    trace_filter_bytes: []
+                }
+                scrape_seq += 1
+                let _ = scrape_tx.try_send(move batch)
+            }
+        }
+
+        // 3. Periodic alert rule evaluation (every 10s).
+        if !cfg.alert_rules.is_empty() && now_mono >= last_alert_ms && (now_mono - last_alert_ms) >= 10_000 {
+            last_alert_ms = now_mono
+            let errs = load_shared_u64(flush_errors).to_f64()
+            let batches = load_shared_u64(flushed_batches).to_f64()
+            for r in 0..cfg.alert_rules.len() {
+                let rule = cfg.alert_rules[r]
+                let obs: Option<f64> = if rule.metric == "flush_errors" {
+                    .Some(errs)
+                } else if rule.metric == "batches_persisted" {
+                    .Some(batches)
+                } else {
+                    .None
+                }
+                let _ = st.evaluate_alert_rule(cfg, rule, obs, now_wall_ms)
+            }
+        }
+
+        // 4. Flush due webhook outbox notifications.
+        let _ = st.flush_outbox(now_wall_ms)
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+
+    std.sync.Sink.release(move hb_tx)
+    std.sync.Sink.release(move scrape_tx)
+    std.sync.Shared.release_atomic(move flushed_batches)
+    std.sync.Shared.release_atomic(move flush_errors)
+}
+
+test "MonitorState handles probe thresholds, quiet-hours suppression, and outbox dedup" {
+    let cfg = crimson.config.Config {
+        db: crimson.db.turso.ConnectionConfig.local("./data/crimson.db")
+        pipeline: crimson.config.PipelineConfig.default()
+        retention_days: .Some(7)
+        uptime_checks: [
+            crimson.config.UptimeCheckConfig {
+                id: "api"
+                target: "https://example.com/health"
+                interval_ms: 1000
+                timeout_ms: 500
+                fail_threshold: 2
+                recover_threshold: 2
+            }
+        ]
+        alert_rules: [
+            crimson.config.AlertRuleConfig {
+                id: "err-spike"
+                service: "api"
+                metric: "error_rate"
+                threshold: 0.1
+                window_seconds: 60
+                enabled: true
+            }
+        ]
+        scrape_targets: []
+        quiet_hours: []
+    }
+    let st = MonitorState.from_config(cfg, 0, .Some("https://hooks.example.com/a"), false, false)?
+    let fail_out = ProbeRunOutcome { check_id: "api", ok: false, status: 503, latency_ms: 12, detail: "503" }
+    let ok_out = ProbeRunOutcome { check_id: "api", ok: true, status: 200, latency_ms: 5, detail: "ok" }
+
+    // 1st failure does not open incident (fail_threshold=2).
+    assert st.record_probe_outcome(0, cfg, fail_out, 1000).is_none()
+    assert st.outbox.entries.is_empty()
+    // 2nd failure opens incident and enqueues outbox item.
+    assert st.record_probe_outcome(0, cfg, fail_out, 2000).is_some()
+    assert st.outbox.entries.len() == 1
+    // 2 consecutive successes recover.
+    assert st.record_probe_outcome(0, cfg, ok_out, 3000).is_none()
+    assert st.record_probe_outcome(0, cfg, ok_out, 4000).is_some()
+    assert st.outbox.entries.len() == 2
+
+    // Alert rule fires and deduplicates within the same hour bucket.
+    assert st.evaluate_alert_rule(cfg, cfg.alert_rules[0], .Some(0.25), 5000)
+    assert st.evaluate_alert_rule(cfg, cfg.alert_rules[0], .Some(0.25), 5100)
+    assert st.outbox.entries.len() == 3
+
+    // Quiet hours suppress outbound enqueue while still tracking incident state.
+    let qcfg = crimson.config.Config {
+        db: cfg.db
+        pipeline: cfg.pipeline
+        retention_days: cfg.retention_days
+        uptime_checks: cfg.uptime_checks
+        alert_rules: cfg.alert_rules
+        scrape_targets: []
+        quiet_hours: [
+            crimson.config.QuietHoursConfig {
+                id: "all-day"
+                start_minute: 0
+                end_minute: 1439
+                timezone_offset_minutes: 0
+            }
+        ]
+    }
+    let qst = MonitorState.from_config(qcfg, 0, .Some("https://hooks.example.com/a"), false, false)?
+    assert qst.evaluate_alert_rule(qcfg, qcfg.alert_rules[0], .Some(0.5), 60_000)
+    assert qst.outbox.entries.is_empty()
+}

@@ -25,6 +25,46 @@ pub struct ServerOptions {
     pub flush_interval_ms: u64 = DEFAULT_FLUSH_INTERVAL_MS
     pub flush_batch_size: u64 = DEFAULT_FLUSH_BATCH_SIZE
     pub shards: u64 = 0
+    pub drop_logs_below: Option<crimson.core.Severity> = .None
+    pub sample_traces_bps: u16 = 10000
+    pub retention_days: u32 = 0
+    pub host_metrics_enabled: bool = false
+    pub grpc_port: u16 = 0
+    pub config_path: Option<str> = .None
+    pub webhook_url: Option<str> = .None
+    pub allow_http_probes: bool = false
+    pub allow_private_probes: bool = false
+}
+
+/// Passive cron heartbeat event forwarded to the single DB writer thread.
+pub struct HeartbeatEvent {
+    pub check_id: str
+    pub ok: bool
+    pub ts_ms: u64
+}
+
+/// Read-only live API query dispatched to the DB thread holding the warm `SqliteDriver`.
+pub linear struct LiveQueryRequest {
+    pub path: str
+    pub params: LiveQueryParams
+    pub reply: std.sync.Sink<str>
+}
+
+pub fn LiveQueryRequest.release(move r: LiveQueryRequest) {
+    let LiveQueryRequest { path: _, params: _, reply } = move r
+    std.sync.Sink.release(move reply)
+}
+
+priv fn current_utc_day_key() -> crimson.core.DayKey needs { std.sys.Clock } {
+    let wall = std.time.wall_ns()
+    crimson.core.DayKey.from_wall_ns(wall) catch {
+        crimson.core.Error { .. } => crimson.core.DayKey { year: 2026, month: 1, day: 1 }
+    }
+}
+
+priv fn current_wall_ns_u64() -> u64 needs { std.sys.Clock } {
+    let w = std.time.wall_ns()
+    if w < 0 { 0 } else { w.to_u64() }
 }
 
 pub fn ServerOptions.default_serve() -> ServerOptions {
@@ -67,6 +107,7 @@ pub struct RuntimeStats {
     pub rejected_413: u64
     pub rejected_415: u64
     pub flush_dropped: u64
+    pub filtered_dropped: u64
     pub next_seq: u64
     pub host_mem_available_bytes: u64
 }
@@ -81,6 +122,7 @@ pub fn RuntimeStats.empty() -> RuntimeStats {
         rejected_413: 0
         rejected_415: 0
         flush_dropped: 0
+        filtered_dropped: 0
         next_seq: 1
         host_mem_available_bytes: 0
     }
@@ -90,6 +132,9 @@ pub fn RuntimeStats.empty() -> RuntimeStats {
 /// Sends compressed telemetry batches to a bounded channel drained periodically to SQLite.
 pub linear struct CrimsonHandler {
     pub tx: std.sync.Sink<crimson.db.TelemetryBatch>
+    pub idx_tx: std.sync.Sink<crimson.db.sqlite.BatchIndexEntry>
+    pub hb_tx: std.sync.Sink<HeartbeatEvent>
+    pub q_tx: std.sync.Sink<LiveQueryRequest>
     pub scratch: crimson.pipeline.WorkerScratch
     pub comp_scratch: crimson.db.CodecScratch
     pub snappy_scratch: snappy.DecompressScratch
@@ -100,28 +145,37 @@ pub linear struct CrimsonHandler {
     pub miner: crimson.analytics.PatternMiner
     pub stats: RuntimeStats
     pub read_only: bool
+    pub data_dir: str
     pub today: crimson.core.DayKey
+    pub drop_logs_below: Option<crimson.core.Severity>
+    pub sample_traces_bps: u16
     pub engine_version: str
     pub journal_mode: str
     pub flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>
     pub flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>
     pub flush_errors: std.sync.Shared<std.sync.Atomic<u64>>
+    pub host_mem_avail: std.sync.Shared<std.sync.Atomic<u64>>
     pub node_id: str
 }
 
 pub fn CrimsonHandler.new(
     move tx: std.sync.Sink<crimson.db.TelemetryBatch>,
+    move idx_tx: std.sync.Sink<crimson.db.sqlite.BatchIndexEntry>,
+    move hb_tx: std.sync.Sink<HeartbeatEvent>,
+    move q_tx: std.sync.Sink<LiveQueryRequest>,
     options: ServerOptions,
     engine_version: str,
     journal_mode: str,
     move flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
     move flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     move flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+    move host_mem_avail: std.sync.Shared<std.sync.Atomic<u64>>,
     initial_batches: u64,
+    initial_day: crimson.core.DayKey,
     node_id: str,
 ) -> CrimsonHandler {
     let auth = crimson.pipeline.IngestAuthConfig.from_secret(
-        options.ingest_token.clone(),
+        options.ingest_token,
         options.allow_insecure_non_loopback,
     )
     let limits = crimson.pipeline.OtlpHttpLimits {
@@ -134,6 +188,9 @@ pub fn CrimsonHandler.new(
     }
     CrimsonHandler {
         tx: tx
+        idx_tx: idx_tx
+        hb_tx: hb_tx
+        q_tx: q_tx
         scratch: crimson.pipeline.WorkerScratch.new(4096)
         comp_scratch: crimson.db.CodecScratch.new()
         snappy_scratch: snappy.DecompressScratch.new()
@@ -151,16 +208,21 @@ pub fn CrimsonHandler.new(
             rejected_413: 0
             rejected_415: 0
             flush_dropped: 0
+            filtered_dropped: 0
             next_seq: initial_batches + 1
             host_mem_available_bytes: 0
         }
         read_only: options.read_only
-        today: crimson.core.DayKey { year: 2026, month: 12, day: 29 }
+        data_dir: options.data_dir.clone()
+        today: initial_day
+        drop_logs_below: options.drop_logs_below
+        sample_traces_bps: options.sample_traces_bps
         engine_version: engine_version.clone()
         journal_mode: journal_mode.clone()
         flushed_batches: flushed_batches
         flushed_bytes: flushed_bytes
         flush_errors: flush_errors
+        host_mem_avail: host_mem_avail
         node_id: node_id.clone()
     }
 }
@@ -170,9 +232,13 @@ pub fn CrimsonHandler.new(
 pub fn CrimsonHandler.release(move h: CrimsonHandler) {
     let CrimsonHandler {
         tx,
+        idx_tx,
+        hb_tx,
+        q_tx,
         flushed_batches,
         flushed_bytes,
         flush_errors,
+        host_mem_avail,
         scratch: _,
         comp_scratch: _,
         snappy_scratch: _,
@@ -183,15 +249,22 @@ pub fn CrimsonHandler.release(move h: CrimsonHandler) {
         miner: _,
         stats: _,
         read_only: _,
+        data_dir: _,
         today: _,
+        drop_logs_below: _,
+        sample_traces_bps: _,
         engine_version: _,
         journal_mode: _,
         node_id: _,
     } = h
     std.sync.Sink.release(move tx)
+    std.sync.Sink.release(move idx_tx)
+    std.sync.Sink.release(move hb_tx)
+    std.sync.Sink.release(move q_tx)
     std.sync.Shared.release_atomic(move flushed_batches)
     std.sync.Shared.release_atomic(move flushed_bytes)
     std.sync.Shared.release_atomic(move flush_errors)
+    std.sync.Shared.release_atomic(move host_mem_avail)
 }
 
 @inline
@@ -235,6 +308,8 @@ priv fn status_json(h: CrimsonHandler) -> str {
     out.push_u64(flush_errs)
     out.push_str(",\"flush_dropped\":")
     out.push_u64(h.stats.flush_dropped)
+    out.push_str(",\"filtered_dropped\":")
+    out.push_u64(h.stats.filtered_dropped)
     out.push_str(",\"otlp_accepted\":")
     out.push_u64(h.stats.otlp_accepted)
     out.push_str(",\"prom_accepted\":")
@@ -250,7 +325,8 @@ priv fn status_json(h: CrimsonHandler) -> str {
     out.push_str(",\"patterns\":")
     out.push_u64(patterns)
     out.push_str(",\"host_mem_available_bytes\":")
-    out.push_u64(h.stats.host_mem_available_bytes)
+    let live_mem = load_shared_u64(h.host_mem_avail)
+    out.push_u64(if live_mem > 0 { live_mem } else { h.stats.host_mem_available_bytes })
     out.push_str("}")
     out.to_str() catch {
         std.Malformed { .. } => "{\"ok\":true}"
@@ -285,9 +361,42 @@ priv fn persist_batch(
     signal: crimson.core.SignalKind,
     payload: [u8],
 ) {
+    if should_drop_log_batch(h.drop_logs_below, signal, payload) {
+        h.stats.filtered_dropped += 1
+        return
+    }
+    let meta = extract_batch_meta(signal, payload, 32)
+    if !should_keep_trace_batch(h.sample_traces_bps, signal, meta) {
+        h.stats.filtered_dropped += 1
+        return
+    }
     let seq = h.stats.next_seq
     h.stats.next_seq += 1
     let comp = crimson.db.compress_adaptive(payload, mut h.comp_scratch)
+    let ts_ns = seq * 1000
+    let red: Vec<crimson.db.ServiceRollup> = if !meta.service_name.is_empty() {
+        [crimson.db.ServiceRollup {
+            service: meta.service_name.clone()
+            environment: ""
+            version: ""
+            counts: crimson.db.RedCounts {
+                requests: 1
+                errors: if meta.has_error { 1 } else { 0 }
+                total_duration_ns: 0
+                max_duration_ns: 0
+            }
+        }]
+    } else {
+        []
+    }
+    let rollup = crimson.db.BatchRollup {
+        min_received_ns: crimson.core.TimestampNs { raw: ts_ns }
+        max_received_ns: crimson.core.TimestampNs { raw: ts_ns }
+        max_severity: meta.max_severity
+        max_span_duration_ns: 0
+        red: red
+        latency_kll_bytes: []
+    }
     let batch = crimson.db.TelemetryBatch {
         id: crimson.db.BatchId {
             node_instance_id: h.node_id.clone()
@@ -299,11 +408,151 @@ priv fn persist_batch(
         compression: comp.compression
         payload: comp.bytes
         raw_len: comp.raw_len
-        rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: seq * 1000 })
+        rollup: rollup
         trace_filter_bytes: []
     }
     if h.tx.try_send(move batch).is_err() {
         h.stats.flush_dropped += 1
+    } else {
+        let tokens = extract_search_tokens(payload, 24)
+        if !meta.trace_ids.is_empty() || !tokens.is_empty() {
+            let idx = crimson.db.sqlite.BatchIndexEntry {
+                day: h.today
+                node_instance_id: h.node_id.clone()
+                batch_seq: seq
+                trace_ids: meta.trace_ids
+                tokens: tokens
+            }
+            let _ = h.idx_tx.try_send(move idx)
+        }
+    }
+}
+
+/// Handles `POST /heartbeat/<id>` and `POST /heartbeat/<id>/fail` by enqueuing a heartbeat
+/// event onto the single DB writer thread (zero lock contention on HTTP shards).
+priv fn try_handle_heartbeat(mut h: CrimsonHandler, path: str) -> Option<(u16, str)> {
+    if !path.starts_with("/heartbeat/") {
+        return .None
+    }
+    let rest = path[11..path.len()]
+    if rest.is_empty() {
+        return .Some((400u16, "{\"error\":\"missing heartbeat id\"}"))
+    }
+    let (check_id, ok) = if rest.ends_with("/fail") && rest.len() > 5 {
+        (rest[0..(rest.len() - 5)].clone(), false)
+    } else {
+        (rest.clone(), true)
+    }
+    let ev = HeartbeatEvent {
+        check_id: check_id
+        ok: ok
+        ts_ms: 0
+    }
+    match h.hb_tx.try_send(move ev) {
+        .Ok(()) => .Some((200u16, if ok { "{\"ok\":true,\"status\":\"healthy\"}" } else { "{\"ok\":true,\"status\":\"failed\"}" }))
+        .Err(_) => .Some((503u16, "{\"error\":\"heartbeat queue full\"}"))
+    }
+}
+
+/// Dispatches live read-only historical API routes to the warm DB thread over a bounded
+/// request/reply channel (zero extra DB opens, zero `std.sys.Host` leaks into handlers).
+priv fn try_query_live_api(h: CrimsonHandler, path: str, query_str: str) -> Option<str> {
+    let is_hist = path == "/api/logs"
+        || path == "/api/spans"
+        || path == "/api/metrics"
+        || path == "/api/services"
+        || path.starts_with("/api/traces/")
+        || path == "/api/errors"
+        || path == "/api/deploys"
+        || path == "/api/uptime"
+        || path == "/api/slo"
+        || path == "/api/v1/query_range"
+        || path == "/loki/api/v1/query"
+    if !is_hist {
+        return .None
+    }
+    let params = parse_live_query_params(query_str)
+    let reply_ch = std.sync.Channel.new<str>(1)
+    let req = LiveQueryRequest {
+        path: path.clone()
+        params: params
+        reply: reply_ch.sink()
+    }
+    let sent = match h.q_tx.try_send(move req) {
+        .Ok(()) => true
+        .Err(.Full { item }) => {
+            item.release()
+            false
+        }
+        .Err(.Closed { item }) => {
+            item.release()
+            false
+        }
+    }
+    let body = if sent {
+        match reply_ch.recv_timeout(2_000_000_000) {
+            .Ok(b) => b
+            .Err(_) => "{\"error\":\"query timeout\"}"
+        }
+    } else {
+        "{\"error\":\"query queue full\"}"
+    }
+    std.sync.Channel.release(move reply_ch)
+    .Some(body)
+}
+
+priv fn drain_queries(
+    q_ch: std.sync.Channel<LiveQueryRequest>,
+    mut db: crimson.db.sqlite.SqliteDriver,
+    mut qcache: crimson.analytics.QueryCache,
+    db_epoch: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let req = match q_ch.try_recv() {
+            .Ok(r) => r
+            .Err(_) => break
+        }
+        let LiveQueryRequest { path, params, reply } = move req
+        let now_ns = std.sys.Clock.now()
+        let cache_key = "${std.text.show(db_epoch)}|${path}|${params.text}|${params.service}|${params.trace_id}|${std.text.show(params.limit)}"
+        if qcache.get(cache_key, now_ns) is .Some(hit_bytes) {
+            if (try std.text.from_utf8_slice(hit_bytes.view_of())) is .Ok(hit_str) {
+                let _ = reply.try_send(move hit_str)
+                std.sync.Sink.release(move reply)
+                continue
+            }
+        }
+        let res = try {
+            if path == "/api/logs" || path == "/loki/api/v1/query" {
+                query_logs_json(mut db, params)?
+            } else if path == "/api/spans" {
+                query_spans_json(mut db, params)?
+            } else if path.starts_with("/api/traces/") {
+                let tid = path[12..path.len()].clone()
+                query_spans_json(mut db, LiveQueryParams { text: params.text, service: params.service, trace_id: tid, sql: "", limit: params.limit })?
+            } else if path == "/api/metrics" || path == "/api/v1/query_range" {
+                query_metrics_json(mut db, params)?
+            } else if path == "/api/services" {
+                query_services_json(mut db, params.service)?
+            } else if path == "/api/errors" {
+                query_errors_json(mut db, params.limit)?
+            } else if path == "/api/deploys" {
+                query_deploys_json(mut db, params.limit)?
+            } else if path == "/api/uptime" {
+                query_uptime_json(mut db)?
+            } else {
+                query_slo_json(mut db)?
+            }
+        }
+        let body = match res {
+            .Ok(b) => {
+                qcache.put(cache_key, std.bytes.of_str(b), now_ns)
+                b
+            }
+            .Err(e) => "{\"error\":\"${e.message}\"}"
+        }
+        let _ = reply.try_send(move body)
+        std.sync.Sink.release(move reply)
     }
 }
 
@@ -481,6 +730,23 @@ impl http.Handler for CrimsonHandler {
             return
         }
 
+        if method == "POST" {
+            if try_handle_heartbeat(mut h, path) is .Some(hb_res) {
+                let hb_bytes: [u8] = hb_res.1
+                http.write_bytes_response(mut tx, hb_res.0, "application/json", hb_bytes, date, close)
+                return
+            }
+        }
+
+        if method == "GET" {
+            let query_str = http.query_text(rx, req.head)
+            if try_query_live_api(h, path, query_str) is .Some(hist_json) {
+                let hist_bytes: [u8] = hist_json
+                http.write_bytes_response(mut tx, 200, "application/json", hist_bytes, date, close)
+                return
+            }
+        }
+
         http.write_bytes_response(mut tx, 404, "application/json", b"{\"error\":\"not found\"}", date, close)
     }
 }
@@ -500,21 +766,38 @@ priv fn header_str_opt_head(head: http.RequestHead, rx: [u8], name: str) -> Opti
     }
 }
 
+priv fn register_crimson_routes(mut rb: http.RouterBuilder) fails { http.RouteConflict } {
+    rb.add(.Post, "/v1/traces", 1u32)?
+    rb.add(.Post, "/v1/logs", 2u32)?
+    rb.add(.Post, "/v1/metrics", 3u32)?
+    rb.add(.Post, "/api/v1/write", 4u32)?
+    rb.add(.Post, "/loki/api/v1/push", 5u32)?
+    rb.add(.Get, "/api/status", 6u32)?
+    rb.add(.Get, "/api/health", 7u32)?
+    rb.add(.Get, "/status", 8u32)?
+    rb.add(.Get, "/openapi.json", 9u32)?
+    rb.add(.Get, "/api/patterns", 10u32)?
+    rb.add(.Get, "/api/v1/query", 11u32)?
+    rb.add(.Get, "/api/stream", 12u32)?
+    rb.add(.Post, "/heartbeat/{id}", 13u32)?
+    rb.add(.Post, "/heartbeat/{id}/fail", 14u32)?
+    rb.add(.Get, "/api/logs", 15u32)?
+    rb.add(.Get, "/api/spans", 16u32)?
+    rb.add(.Get, "/api/traces/{id}", 17u32)?
+    rb.add(.Get, "/api/metrics", 18u32)?
+    rb.add(.Get, "/api/services", 19u32)?
+    rb.add(.Get, "/api/errors", 20u32)?
+    rb.add(.Get, "/api/deploys", 21u32)?
+    rb.add(.Get, "/api/uptime", 22u32)?
+    rb.add(.Get, "/api/slo", 23u32)?
+    rb.add(.Get, "/api/v1/query_range", 24u32)?
+    rb.add(.Get, "/loki/api/v1/query", 25u32)?
+}
+
 priv fn build_crimson_router() -> http.Router fails { crimson.core.Error } {
     let rb = http.RouterBuilder.new()
     try {
-        rb.add(.Post, "/v1/traces", 1u32)?
-        rb.add(.Post, "/v1/logs", 2u32)?
-        rb.add(.Post, "/v1/metrics", 3u32)?
-        rb.add(.Post, "/api/v1/write", 4u32)?
-        rb.add(.Post, "/loki/api/v1/push", 5u32)?
-        rb.add(.Get, "/api/status", 6u32)?
-        rb.add(.Get, "/api/health", 7u32)?
-        rb.add(.Get, "/status", 8u32)?
-        rb.add(.Get, "/openapi.json", 9u32)?
-        rb.add(.Get, "/api/patterns", 10u32)?
-        rb.add(.Get, "/api/v1/query", 11u32)?
-        rb.add(.Get, "/api/stream", 12u32)?
+        register_crimson_routes(mut rb)?
         rb.compile()?
     } catch {
         e => fail crimson.core.Error.invalid_config("failed to compile HTTP router: ${std.text.show(e)}")
@@ -723,6 +1006,29 @@ priv fn handle_app_request(mut h: CrimsonHandler, mut req: http.Request) -> http
         }
     }
 
+    if method == "POST" {
+        if try_handle_heartbeat(mut h, path) is .Some(hb_res) {
+            return http.Response {
+                status: hb_res.0
+                content_type: "application/json"
+                headers: ""
+                body: .Text(hb_res.1)
+            }
+        }
+    }
+
+    if method == "GET" {
+        let query_str = http.query_text(rx, req.head)
+        if try_query_live_api(h, path, query_str) is .Some(hist_json) {
+            return http.Response {
+                status: 200
+                content_type: "application/json"
+                headers: ""
+                body: .Text(hist_json)
+            }
+        }
+    }
+
     http.Response {
         status: 404
         content_type: "application/json"
@@ -737,18 +1043,7 @@ priv fn release_shared_handler(move s: std.sync.Shared<std.sync.Mutex<CrimsonHan
 
 priv layer CrimsonUringApp(move shared: std.sync.Shared<std.sync.Mutex<CrimsonHandler>>): http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Post, "/v1/traces", 1u32)?
-        b.add(.Post, "/v1/logs", 2u32)?
-        b.add(.Post, "/v1/metrics", 3u32)?
-        b.add(.Post, "/api/v1/write", 4u32)?
-        b.add(.Post, "/loki/api/v1/push", 5u32)?
-        b.add(.Get, "/api/status", 6u32)?
-        b.add(.Get, "/api/health", 7u32)?
-        b.add(.Get, "/status", 8u32)?
-        b.add(.Get, "/openapi.json", 9u32)?
-        b.add(.Get, "/api/patterns", 10u32)?
-        b.add(.Get, "/api/v1/query", 11u32)?
-        b.add(.Get, "/api/stream", 12u32)?
+        register_crimson_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -835,19 +1130,20 @@ priv fn parse_ipv4_host_u32(host: str) -> u32 fails { crimson.core.Error } {
 priv fn flush_pending_to_db(
     mut db: crimson.db.sqlite.SqliteDriver,
     mut pending: Vec<crimson.db.TelemetryBatch>,
+    mut pending_idx: Vec<crimson.db.sqlite.BatchIndexEntry>,
     flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
     flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs } {
     let pending_len = pending.len()
-    if pending_len == 0 {
-        return
+    if pending_len == 0 && pending_idx.is_empty() {
+        return false
     }
     let payload_bytes: u64 = 0
     for i in 0..pending_len {
         payload_bytes += pending[i].payload.len()
     }
-    let write_res = try db.write_batches_drain(mut pending)
+    let write_res = try db.write_batches_atomic_drain(mut pending, mut pending_idx)
     match write_res {
         .Ok(outcome) => {
             add_shared_u64(flushed_batches, outcome.inserted)
@@ -862,55 +1158,156 @@ priv fn flush_pending_to_db(
                     .Err(_) => {}
                 }
             }
+            outcome.inserted > 0
         }
         .Err(_) => {
             add_shared_u64(flush_errors, 1)
+            false
         }
     }
 }
 
-/// Drains queued telemetry batches on the calling thread and commits them periodically to SQLite.
-/// Bounded latency: flushes whenever `pending.len() >= flush_batch_size` or `flush_interval_ms`
-/// has elapsed since the previous flush, even under continuous traffic.
+priv fn drain_heartbeats(
+    hb_ch: std.sync.Channel<HeartbeatEvent>,
+    mut db: crimson.db.sqlite.SqliteDriver,
+    flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let hb_buf = Vec.new<HeartbeatEvent>()
+    let _ = hb_ch.drain(mut hb_buf)
+    if hb_buf.is_empty() {
+        return false
+    }
+    let now_ms = current_wall_ns_u64() / 1_000_000
+    let hour_epoch = now_ms / 3_600_000
+    for i in 0..hb_buf.len() {
+        let ev = hb_buf[i]
+        let ts = if ev.ts_ms == 0 { now_ms } else { ev.ts_ms }
+        let st = crimson.db.sqlite.StoredUptime {
+            check_id: ev.check_id.clone()
+            state: if ev.ok { "healthy" } else { "down" }
+            last_ts_ms: ts
+            consecutive_failures: if ev.ok { 0 } else { 1 }
+            consecutive_successes: if ev.ok { 1 } else { 0 }
+            open_incident: !ev.ok
+        }
+        db.upsert_uptime_state(st) catch {
+            crimson.core.Error { .. } => { add_shared_u64(flush_errors, 1) }
+        }
+        db.record_uptime_hourly(ev.check_id, hour_epoch, ev.ok, 0) catch {
+            crimson.core.Error { .. } => { add_shared_u64(flush_errors, 1) }
+        }
+        if !ev.ok {
+            let inc = crimson.db.sqlite.StoredIncident {
+                id: "hb:${ev.check_id}:${std.text.show(ts)}"
+                source_kind: "heartbeat"
+                source_id: ev.check_id.clone()
+                opened_at_ms: ts
+                recovered_at_ms: .None
+                summary: "heartbeat reported failure"
+            }
+            db.upsert_incident(inc) catch {
+                crimson.core.Error { .. } => { add_shared_u64(flush_errors, 1) }
+            }
+        }
+    }
+    true
+}
+
+/// Drains queued telemetry batches, trace/token indices, and heartbeats atomically on the
+/// calling thread, serves cached live queries via `QueryCache`, runs retention pruning on UTC
+/// day rollover, and refreshes Linux host metrics when enabled.
 priv fn run_periodic_flusher(
     ch: std.sync.Channel<crimson.db.TelemetryBatch>,
+    idx_ch: std.sync.Channel<crimson.db.sqlite.BatchIndexEntry>,
+    hb_ch: std.sync.Channel<HeartbeatEvent>,
+    q_ch: std.sync.Channel<LiveQueryRequest>,
     mut db: crimson.db.sqlite.SqliteDriver,
     flush_interval_ms: u64,
     flush_batch_size: u64,
+    retention_days: u32,
+    host_metrics_enabled: bool,
     flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
     flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+    host_mem_avail: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let interval_ms = if flush_interval_ms == 0 { DEFAULT_FLUSH_INTERVAL_MS } else { flush_interval_ms }
     let max_batch = if flush_batch_size == 0 { DEFAULT_FLUSH_BATCH_SIZE } else { flush_batch_size }
     let pending = Vec.with_capacity<crimson.db.TelemetryBatch>(max_batch)
+    let pending_idx = Vec.with_capacity<crimson.db.sqlite.BatchIndexEntry>(max_batch)
+    let qcache = crimson.analytics.QueryCache.new(256, 4 * 1024 * 1024, 2_000_000_000) catch {
+        crimson.core.Error { .. } => return
+    }
+    let db_epoch: u64 = 1
     let last_flush_ms = std.sys.Clock.now() / 1_000_000
+    let last_host_ms = last_flush_ms
+    let last_retention_day = current_utc_day_key()
 
     loop {
+        if drain_heartbeats(hb_ch, mut db, flush_errors) {
+            db_epoch += 1
+        }
+        drain_queries(q_ch, mut db, mut qcache, db_epoch)
         let now_ms = std.sys.Clock.now() / 1_000_000
+        if retention_days > 0 {
+            let now_day = current_utc_day_key()
+            if now_day.to_epoch_days() > last_retention_day.to_epoch_days() {
+                if (try db.exec_retention(now_day, retention_days)) is .Ok(rs) {
+                    if rs.deleted_batches > 0 {
+                        db_epoch += 1
+                    }
+                } else {
+                    add_shared_u64(flush_errors, 1)
+                }
+                last_retention_day = now_day
+            }
+        }
+        if host_metrics_enabled && now_ms >= last_host_ms && (now_ms - last_host_ms) >= 30_000 {
+            last_host_ms = now_ms
+            if (try crimson.probe.host.collect_linux_host_metrics()) is .Ok(snap) {
+                std.sync.Shared.with(host_mem_avail) { a => a.store(snap.mem_available_bytes, .Release) }
+            }
+        }
         let elapsed_ms = if now_ms >= last_flush_ms { now_ms - last_flush_ms } else { 0 }
         let wait_ms = if pending.is_empty() {
-            interval_ms
+            std.num.min(interval_ms, 5u64)
         } else if elapsed_ms >= interval_ms {
-            flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
+            let _ = idx_ch.drain(mut pending_idx)
+            if flush_pending_to_db(mut db, mut pending, mut pending_idx, flushed_batches, flushed_bytes, flush_errors) {
+                db_epoch += 1
+            }
             last_flush_ms = now_ms
-            interval_ms
+            std.num.min(interval_ms, 5u64)
         } else {
-            interval_ms - elapsed_ms
+            std.num.min(interval_ms - elapsed_ms, 5u64)
         }
         let recv_res = ch.recv_timeout(wait_ms * 1_000_000)
         match move recv_res {
             .Err(err) => {
                 match err {
                     .Timeout => {
+                        if drain_heartbeats(hb_ch, mut db, flush_errors) {
+                            db_epoch += 1
+                        }
                         if !pending.is_empty() {
-                            flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                            let _ = idx_ch.drain(mut pending_idx)
+                            if flush_pending_to_db(mut db, mut pending, mut pending_idx, flushed_batches, flushed_bytes, flush_errors) {
+                                db_epoch += 1
+                            }
                             last_flush_ms = std.sys.Clock.now() / 1_000_000
                         }
+                        drain_queries(q_ch, mut db, mut qcache, db_epoch)
                     }
                     .Closed => {
+                        if drain_heartbeats(hb_ch, mut db, flush_errors) {
+                            db_epoch += 1
+                        }
                         let _ = ch.drain(mut pending)
-                        flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                        let _ = idx_ch.drain(mut pending_idx)
+                        if flush_pending_to_db(mut db, mut pending, mut pending_idx, flushed_batches, flushed_bytes, flush_errors) {
+                            db_epoch += 1
+                        }
+                        drain_queries(q_ch, mut db, mut qcache, db_epoch)
                         break
                     }
                 }
@@ -921,10 +1318,13 @@ priv fn run_periodic_flusher(
                 }
                 pending.push(move first)
                 let _ = ch.drain(mut pending)
+                let _ = idx_ch.drain(mut pending_idx)
                 let after_ms = std.sys.Clock.now() / 1_000_000
                 let after_elapsed = if after_ms >= last_flush_ms { after_ms - last_flush_ms } else { 0 }
                 if pending.len() >= max_batch || after_elapsed >= interval_ms {
-                    flush_pending_to_db(mut db, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                    if flush_pending_to_db(mut db, mut pending, mut pending_idx, flushed_batches, flushed_bytes, flush_errors) {
+                        db_epoch += 1
+                    }
                     last_flush_ms = after_ms
                 }
             }
@@ -1653,9 +2053,9 @@ priv fn run_http_listener_loop(
 /// with a dedicated periodic batch flusher on the main thread.
 pub fn run_http_server(
     options: ServerOptions,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { crimson.core.Error } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { crimson.core.Error } {
     let auth_cfg = crimson.pipeline.IngestAuthConfig.from_secret(
-        options.ingest_token.clone(),
+        options.ingest_token,
         options.allow_insecure_non_loopback,
     )
     if !options.read_only {
@@ -1687,36 +2087,81 @@ pub fn run_http_server(
     let auto_shards = std.num.clamp(std.tasks.Tasks.width(), 1u64, 16u64)
     let desired_shards = if options.shards == 0 { auto_shards } else { std.num.clamp(options.shards, 1u64, 16u64) }
     let mode_label = if options.read_only { "web" } else { "serve" }
-    let _ = try std.sys.Stdio.write_out(
+    std.sys.Stdio.write_out(
         "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: bsqlite ${engine_mode}, shards: ${std.text.show(desired_shards)}, db_batches: ${std.text.show(init_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)})\n"
-    )
+    ) catch {
+        std.sys.IoError { .. } => {}
+    }
 
     let ch = std.sync.Channel.new<crimson.db.TelemetryBatch>(DEFAULT_FLUSH_QUEUE_CAP)
+    let idx_ch = std.sync.Channel.new<crimson.db.sqlite.BatchIndexEntry>(DEFAULT_FLUSH_QUEUE_CAP)
+    let hb_ch = std.sync.Channel.new<HeartbeatEvent>(256)
+    let q_ch = std.sync.Channel.new<LiveQueryRequest>(128)
     let flushed_batches = std.sync.Shared.new_atomic<u64>(init_batches)
     let flushed_bytes = std.sync.Shared.new_atomic<u64>(init_bytes)
     let flush_errors = std.sync.Shared.new_atomic<u64>(0)
+    let host_mem_avail = std.sync.Shared.new_atomic<u64>(init_host_mem)
     let stop_flag = std.sync.CachePadded.new(std.sync.Atomic.new<bool>(false))
     let srv_port = options.port
     let srv_max_body = options.max_body_bytes
     let srv_max_conns = options.max_connections
+    let monitor_cfg: Option<crimson.config.Config> = match options.config_path {
+        .Some(path) => {
+            let loaded = crimson.config.load_config_files(path, ".env") catch {
+                e => {
+                    crimson.db.sqlite.SqliteDriver.close(move db)
+                    std.sync.Channel.release(move ch)
+                    std.sync.Channel.release(move idx_ch)
+                    std.sync.Channel.release(move hb_ch)
+                    std.sync.Channel.close_drain(move q_ch) { move r => r.release() }
+                    std.sync.Shared.release_atomic(move flushed_batches)
+                    std.sync.Shared.release_atomic(move flushed_bytes)
+                    std.sync.Shared.release_atomic(move flush_errors)
+                    std.sync.Shared.release_atomic(move host_mem_avail)
+                    fail e
+                }
+            }
+            if !loaded.uptime_checks.is_empty() || !loaded.scrape_targets.is_empty() || !loaded.alert_rules.is_empty() {
+                .Some(loaded)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let initial_day = current_utc_day_key()
+    if options.retention_days > 0 {
+        if (try db.exec_retention(initial_day, options.retention_days)) is .Err(_) {
+            add_shared_u64(flush_errors, 1)
+        }
+    }
 
     // Prebuild shard handlers on the caller thread so no `fork` captures `ServerOptions` or `str`.
     let prebuilt = std.sync.Channel.new<CrimsonHandler>(desired_shards + 1)
     for sid in 0..desired_shards {
         let stx = ch.sink()
+        let itx = idx_ch.sink()
+        let htx = hb_ch.sink()
+        let qtx = q_ch.sink()
         let sfb = flushed_batches.share()
         let sfby = flushed_bytes.share()
         let sfe = flush_errors.share()
+        let shma = host_mem_avail.share()
         let node_id = if desired_shards == 1 { "local" } else { "s${std.text.show(sid)}" }
         let h = CrimsonHandler.new(
             move stx,
-            options.clone(),
-            engine_ver.clone(),
-            engine_mode.clone(),
+            move itx,
+            move htx,
+            move qtx,
+            options,
+            engine_ver,
+            engine_mode,
             move sfb,
             move sfby,
             move sfe,
+            move shma,
             init_batches,
+            initial_day,
             node_id,
         )
         h.stats.host_mem_available_bytes = init_host_mem
@@ -1727,6 +2172,9 @@ pub fn run_http_server(
         }
     }
 
+    let mon_webhook = options.webhook_url.clone()
+    let mon_allow_http = options.allow_http_probes
+    let mon_allow_priv = options.allow_private_probes
     let server_res: Result<(), crimson.core.Error> = scope {
         let srv_task = fork {
             run_http_listener_loop(
@@ -1739,23 +2187,97 @@ pub fn run_http_server(
                 stop_flag,
             )?
         }
-        run_periodic_flusher(
-            ch,
-            mut db,
-            options.flush_interval_ms,
-            options.flush_batch_size,
-            flushed_batches,
-            flushed_bytes,
-            flush_errors,
-        )
+        if monitor_cfg is .Some(mcfg) {
+            let mon_ch = std.sync.Channel.new<MonitorLaunchSpec>(1)
+            let spec = MonitorLaunchSpec {
+                cfg: mcfg
+                webhook_url: mon_webhook
+                allow_http: mon_allow_http
+                allow_private_ips: mon_allow_priv
+                hb_tx: hb_ch.sink()
+                scrape_tx: ch.sink()
+                flushed_batches: flushed_batches.share()
+                flush_errors: flush_errors.share()
+            }
+            match mon_ch.try_send(move spec) {
+                .Ok(()) => {}
+                .Err(.Full { item }) => item.release()
+                .Err(.Closed { item }) => item.release()
+            }
+            let _mon_task = fork {
+                match mon_ch.try_recv() {
+                    .Ok(sp) => {
+                        let MonitorLaunchSpec {
+                            cfg,
+                            webhook_url,
+                            allow_http,
+                            allow_private_ips,
+                            hb_tx,
+                            scrape_tx,
+                            flushed_batches: mfb,
+                            flush_errors: mfe,
+                        } = move sp
+                        run_monitor_loop(
+                            cfg,
+                            webhook_url,
+                            allow_http,
+                            allow_private_ips,
+                            move hb_tx,
+                            move scrape_tx,
+                            move mfb,
+                            move mfe,
+                            stop_flag,
+                        )
+                    }
+                    .Err(_) => {}
+                }
+            }
+            run_periodic_flusher(
+                ch,
+                idx_ch,
+                hb_ch,
+                q_ch,
+                mut db,
+                options.flush_interval_ms,
+                options.flush_batch_size,
+                options.retention_days,
+                options.host_metrics_enabled,
+                flushed_batches,
+                flushed_bytes,
+                flush_errors,
+                host_mem_avail,
+            )
+            _mon_task.join()
+            std.sync.Channel.close_drain(move mon_ch) { move sp => sp.release() }
+        } else {
+            run_periodic_flusher(
+                ch,
+                idx_ch,
+                hb_ch,
+                q_ch,
+                mut db,
+                options.flush_interval_ms,
+                options.flush_batch_size,
+                options.retention_days,
+                options.host_metrics_enabled,
+                flushed_batches,
+                flushed_bytes,
+                flush_errors,
+                host_mem_avail,
+            )
+        }
         srv_task.join()
     }
     crimson.db.sqlite.SqliteDriver.close(move db)
     std.sync.Channel.close_drain(move prebuilt) { move h => h.release() }
+    std.sync.Channel.close_drain(move q_ch) { move r => r.release() }
     std.sync.Channel.release(move ch)
+    std.sync.Channel.release(move idx_ch)
+    std.sync.Channel.release(move hb_ch)
     std.sync.Shared.release_atomic(move flushed_batches)
     std.sync.Shared.release_atomic(move flushed_bytes)
     std.sync.Shared.release_atomic(move flush_errors)
+    std.sync.Shared.release_atomic(move host_mem_avail)
     server_res?
 }
 
@@ -1836,29 +2358,42 @@ pub fn run_mcp_stdio(
             break
         }
         let chunk = in_buf.view_of()
-        let step = framer.feed(chunk, mut line_buf)
-        if step is .Line {
-            let ev = session.feed(line_buf.view_of())
-            line_buf.clear()
-            if ev is .Some(event) {
-                if event is .CallTool { call } {
-                    let batches = db.batch_count() catch { crimson.core.Error { .. } => 0 }
-                    let bytes = db.total_bytes() catch { crimson.core.Error { .. } => 0 }
-                    let mode = db.journal_mode() catch { crimson.core.Error { .. } => "wal" }
-                    let text = "{\"storage_engine\":\"bsqlite\",\"journal_mode\":\"${mode}\",\"batches_persisted\":${std.text.show(batches)},\"bytes_persisted\":${std.text.show(bytes)}}"
-                    let result = crimson.mcp.frame_untrusted_payload(call.name, text, crimson.mcp.SafetyOptions.strict())
-                    let _ = session.reply_tool(call.id, move result)
-                }
-            }
-            let out_msgs = session.take_outbound()
-            for i in 0..out_msgs.len() {
-                let payload = out_msgs[i].bytes.clone()
-                payload.push_byte(10u8)
-                std.sys.Stdio.write_out(payload.view_of()) catch {
-                    e => {
-                        crimson.db.sqlite.SqliteDriver.close(move db)
-                        fail crimson.core.Error.transport("MCP stdout write error: ${std.text.show(e)}")
+        let offset: u64 = 0
+        while offset < chunk.len() {
+            let step = framer.feed(chunk[offset..chunk.len()], mut line_buf)
+            match step {
+                .Line { consumed } => {
+                    offset += consumed
+                    let ev = session.feed(line_buf.view_of())
+                    line_buf.clear()
+                    if ev is .Some(event) {
+                        if event is .CallTool { call } {
+                            let tool_params = parse_mcp_query_params(call.arguments_raw)
+                            let text = dispatch_mcp_tool(mut db, call.name, tool_params) catch {
+                                e => "{\"error\":\"${e.message}\"}"
+                            }
+                            let result = crimson.mcp.frame_untrusted_payload(call.name, text, crimson.mcp.SafetyOptions.strict())
+                            let _ = session.reply_tool(call.id, move result)
+                        }
                     }
+                    let out_msgs = session.take_outbound()
+                    for i in 0..out_msgs.len() {
+                        let payload = out_msgs[i].bytes.clone()
+                        payload.push_byte(10u8)
+                        std.sys.Stdio.write_out(payload.view_of()) catch {
+                            e => {
+                                crimson.db.sqlite.SqliteDriver.close(move db)
+                                fail crimson.core.Error.transport("MCP stdout write error: ${std.text.show(e)}")
+                            }
+                        }
+                    }
+                }
+                .TooLong { consumed } => {
+                    offset += consumed
+                    line_buf.clear()
+                }
+                .NeedMore => {
+                    break
                 }
             }
         }

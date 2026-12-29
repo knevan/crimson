@@ -1,0 +1,704 @@
+namespace crimson.server
+
+/// Lightweight metadata extracted from an incoming telemetry batch for live rollups,
+/// `trace_index` population, log-drop filtering, and tail-aware trace sampling.
+pub struct BatchMeta {
+    pub max_severity: crimson.core.Severity
+    pub saw_severity: bool
+    pub has_error: bool
+    pub force_keep_tagged: bool
+    pub service_name: str
+    pub trace_ids: Vec<crimson.core.TraceId>
+}
+
+pub fn BatchMeta.empty(default_sev: crimson.core.Severity) -> BatchMeta {
+    BatchMeta {
+        max_severity: default_sev
+        saw_severity: false
+        has_error: false
+        force_keep_tagged: false
+        service_name: ""
+        trace_ids: []
+    }
+}
+
+@inline
+priv fn severity_rank(s: crimson.core.Severity) -> u8 {
+    match s {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Fatal => 5
+    }
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn match_ascii_ci_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    let n = needle.len()
+    if pos + n > buf.len() {
+        return false
+    }
+    for i in 0..n {
+        if ascii_lower_byte(buf[pos + i]) != ascii_lower_byte(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_severity_bytes(raw: [u8]) -> Option<crimson.core.Severity> {
+    if raw.is_empty() {
+        return .None
+    }
+    if match_ascii_ci_at(raw, 0, b"fatal") || match_ascii_ci_at(raw, 0, b"critical") {
+        return .Some(.Fatal)
+    }
+    if match_ascii_ci_at(raw, 0, b"error") || match_ascii_ci_at(raw, 0, b"err") {
+        return .Some(.Error)
+    }
+    if match_ascii_ci_at(raw, 0, b"warn") {
+        return .Some(.Warn)
+    }
+    if match_ascii_ci_at(raw, 0, b"info") {
+        return .Some(.Info)
+    }
+    if match_ascii_ci_at(raw, 0, b"debug") {
+        return .Some(.Debug)
+    }
+    if match_ascii_ci_at(raw, 0, b"trace") {
+        return .Some(.Trace)
+    }
+    .None
+}
+
+priv fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 || start + nlen > hlen {
+        return .None
+    }
+    let first = needle[0]
+    let end = hlen - nlen + 1
+    let i = start
+    while i < end {
+        if hay[i] == first {
+            let ok = for j in 1..nlen {
+                if hay[i + j] != needle[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_json_quoted_after(buf: [u8], start: u64, max_len: u64) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i = start
+    while i < n && (buf[i] == 32 || buf[i] == 9 || buf[i] == 10 || buf[i] == 13) {
+        i += 1
+    }
+    if i >= n || buf[i] != 58 {
+        return .None
+    }
+    i += 1
+    while i < n && (buf[i] == 32 || buf[i] == 9 || buf[i] == 10 || buf[i] == 13) {
+        i += 1
+    }
+    if i >= n || buf[i] != 34 {
+        return .None
+    }
+    let v0 = i + 1
+    let v1 = v0
+    while v1 < n && buf[v1] != 34 && (v1 - v0) <= max_len {
+        if buf[v1] == 92 {
+            // Skip escaped char cleanly.
+            v1 += 2
+            continue
+        }
+        v1 += 1
+    }
+    if v1 >= n || buf[v1] != 34 {
+        return .None
+    }
+    .Some((v0, v1))
+}
+
+priv fn scan_severity_key(buf: [u8], key: [u8], init_sev: crimson.core.Severity, init_saw: bool) -> (crimson.core.Severity, bool) {
+    let max_sev = init_sev
+    let saw = init_saw
+    let pos: u64 = 0
+    let klen = key.len()
+    while pos < buf.len() {
+        let .Some(hit) = find_bytes_from(buf, key, pos) else {
+            break
+        }
+        let next = hit + klen
+        if read_json_quoted_after(buf, next, 32) is .Some(span) {
+            if parse_severity_bytes(buf[span.0..span.1]) is .Some(sev) {
+                if !saw || severity_rank(sev) > severity_rank(max_sev) {
+                    max_sev = sev
+                }
+                saw = true
+            }
+            pos = span.1 + 1
+        } else {
+            pos = next
+        }
+    }
+    (max_sev, saw)
+}
+
+@inline
+priv fn is_json_payload(payload: [u8]) -> bool {
+    let i: u64 = 0
+    let n = payload.len()
+    while i < n && (payload[i] == 32 || payload[i] == 9 || payload[i] == 10 || payload[i] == 13) {
+        i += 1
+    }
+    i < n && payload[i] == 123
+}
+
+/// Scans an OTLP/Loki JSON log payload for the highest severity present.
+/// Returns `.None` if payload is non-JSON or contains no recognizable severity label.
+pub fn max_log_severity_json(payload: [u8]) -> Option<crimson.core.Severity> {
+    if !is_json_payload(payload) {
+        return .None
+    }
+    let s0 = scan_severity_key(payload, b"\"severityText\"", .Trace, false)
+    let s1 = scan_severity_key(payload, b"\"level\"", s0.0, s0.1)
+    if s1.1 { .Some(s1.0) } else { .None }
+}
+
+/// Returns `true` only when `drop_below` is configured, the signal is `.Logs`,
+/// a recognizable severity exists in the JSON batch, and the HIGHEST severity in
+/// the batch is strictly below `drop_below` (never drops a batch containing higher logs).
+pub fn should_drop_log_batch(
+    drop_below: Option<crimson.core.Severity>,
+    signal: crimson.core.SignalKind,
+    payload: [u8],
+) -> bool {
+    let .Some(min_keep) = drop_below else {
+        return false
+    }
+    if signal != .Logs {
+        return false
+    }
+    let .Some(max_sev) = max_log_severity_json(payload) else {
+        return false
+    }
+    severity_rank(max_sev) < severity_rank(min_keep)
+}
+
+priv fn push_unique_trace_id(mut out: Vec<crimson.core.TraceId>, tid: crimson.core.TraceId, max_ids: u64) {
+    if out.len() >= max_ids {
+        return
+    }
+    if tid.hi == 0 && tid.lo == 0 {
+        return
+    }
+    for i in 0..out.len() {
+        if out[i] == tid {
+            return
+        }
+    }
+    out.push(tid)
+}
+
+priv fn extract_trace_ids_json_key(buf: [u8], key: [u8], mut out: Vec<crimson.core.TraceId>, max_ids: u64) {
+    let pos: u64 = 0
+    let klen = key.len()
+    while pos < buf.len() && out.len() < max_ids {
+        let .Some(hit) = find_bytes_from(buf, key, pos) else {
+            break
+        }
+        let next = hit + klen
+        if read_json_quoted_after(buf, next, 64) is .Some(span) {
+            if span.1 - span.0 == 32 {
+                if (try std.text.from_utf8_slice(buf[span.0..span.1])) is .Ok(hex) {
+                    if (try crimson.core.TraceId.from_hex(hex)) is .Ok(tid) {
+                        push_unique_trace_id(mut out, tid, max_ids)
+                    }
+                }
+            }
+            pos = span.1 + 1
+        } else {
+            pos = next
+        }
+    }
+}
+
+@inline
+priv fn meta_read_varint(buf: [u8], mut at: u64, end: u64) -> Option<u64> {
+    if at < end && buf[at] < 0x80u8 {
+        let v = buf[at].to_u64()
+        at += 1
+        return .Some(v)
+    }
+    let val: u64 = 0
+    for i in 0u32..10 {
+        if at >= end { return .None }
+        let b = buf[at]
+        at += 1
+        if i == 9 && b > 1u8 { return .None }
+        val = val | ((b & 0x7fu8).to_u64() << (7 * i))
+        if b < 0x80u8 { return .Some(val) }
+    }
+    .None
+}
+
+@inline
+priv fn meta_next_pb_field(buf: [u8], mut at: u64, end: u64) -> Option<(u32, u32, u64, u64)> {
+    let .Some(tag) = meta_read_varint(buf, mut at, end) else { return .None }
+    if tag > 0xffff_ffffu64 || tag < 8u64 { return .None }
+    let fno = (tag >> 3).to_u32()
+    let wire = (tag & 7u64).to_u32()
+    if wire == 0 {
+        let v0 = at
+        let .Some(_) = meta_read_varint(buf, mut at, end) else { return .None }
+        .Some((fno, wire, v0, at))
+    } else if wire == 1 {
+        if end - at < 8 { return .None }
+        let v0 = at
+        at += 8
+        .Some((fno, wire, v0, at))
+    } else if wire == 2 {
+        let .Some(len) = meta_read_varint(buf, mut at, end) else { return .None }
+        if len > end - at { return .None }
+        let v0 = at
+        let v1 = at + len
+        at = v1
+        .Some((fno, wire, v0, v1))
+    } else if wire == 5 {
+        if end - at < 4 { return .None }
+        let v0 = at
+        at += 4
+        .Some((fno, wire, v0, at))
+    } else {
+        .None
+    }
+}
+
+priv fn extract_trace_ids_pb(buf: [u8], mut out: Vec<crimson.core.TraceId>, max_ids: u64) {
+    let n = buf.len()
+    let at0: u64 = 0
+    while at0 < n && out.len() < max_ids {
+        let .Some((f0, w0, rs0, rs1)) = meta_next_pb_field(buf, mut at0, n) else { break }
+        if f0 != 1 || w0 != 2 { continue }
+        let at1 = rs0
+        while at1 < rs1 && out.len() < max_ids {
+            let .Some((f1, w1, ss0, ss1)) = meta_next_pb_field(buf, mut at1, rs1) else { break }
+            if f1 != 2 || w1 != 2 { continue }
+            let at2 = ss0
+            while at2 < ss1 && out.len() < max_ids {
+                let .Some((f2, w2, sp0, sp1)) = meta_next_pb_field(buf, mut at2, ss1) else { break }
+                if f2 != 2 || w2 != 2 { continue }
+                let at3 = sp0
+                while at3 < sp1 && out.len() < max_ids {
+                    let .Some((f3, w3, d0, d1)) = meta_next_pb_field(buf, mut at3, sp1) else { break }
+                    if f3 == 1 && w3 == 2 && (d1 - d0) == 16 {
+                        if (try crimson.core.TraceId.from_bytes(buf[d0..d1])) is .Ok(tid) {
+                            push_unique_trace_id(mut out, tid, max_ids)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_service_name_json(buf: [u8]) -> str {
+    if find_bytes_from(buf, b"\"service.name\"", 0) is .Some(pos) {
+        if find_bytes_from(buf, b"\"stringValue\"", pos) is .Some(vpos) {
+            if vpos - pos < 160 {
+                if read_json_quoted_after(buf, vpos + 13, 128) is .Some(span) {
+                    if (try std.text.from_utf8_slice(buf[span.0..span.1])) is .Ok(s) {
+                        return s.clone()
+                    }
+                }
+            }
+        }
+    }
+    if find_bytes_from(buf, b"\"service\"", 0) is .Some(pos) {
+        if read_json_quoted_after(buf, pos + 9, 128) is .Some(span) {
+            if (try std.text.from_utf8_slice(buf[span.0..span.1])) is .Ok(s) {
+                return s.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Extracts severity, service name, error/keep flags, and up to `max_trace_ids` unique 16-byte
+/// `TraceId`s from an OTLP/Loki JSON or OTLP Protobuf payload.
+pub fn extract_batch_meta(
+    signal: crimson.core.SignalKind,
+    payload: [u8],
+    max_trace_ids: u64,
+) -> BatchMeta {
+    let default_sev: crimson.core.Severity = match signal {
+        .Logs => .Info
+        .Traces => .Trace
+        .Metrics => .Info
+    }
+    let meta = BatchMeta.empty(default_sev)
+    if payload.is_empty() {
+        return meta
+    }
+    if is_json_payload(payload) {
+        if signal == .Logs {
+            if max_log_severity_json(payload) is .Some(sev) {
+                meta.max_severity = sev
+                meta.saw_severity = true
+                if severity_rank(sev) >= severity_rank(.Error) {
+                    meta.has_error = true
+                }
+            }
+        } else if signal == .Traces {
+            if find_bytes_from(payload, b"STATUS_CODE_ERROR", 0).is_some()
+                || find_bytes_from(payload, b"\"code\":2", 0).is_some()
+            {
+                meta.has_error = true
+                meta.max_severity = .Error
+            }
+        }
+        if find_bytes_from(payload, b"crimson.keep", 0).is_some() {
+            meta.force_keep_tagged = true
+        }
+        meta.service_name = extract_service_name_json(payload)
+        if signal == .Traces || signal == .Logs {
+            extract_trace_ids_json_key(payload, b"\"traceId\"", mut meta.trace_ids, max_trace_ids)
+            if meta.trace_ids.len() < max_trace_ids {
+                extract_trace_ids_json_key(payload, b"\"trace_id\"", mut meta.trace_ids, max_trace_ids)
+            }
+        }
+    } else if signal == .Traces {
+        extract_trace_ids_pb(payload, mut meta.trace_ids, max_trace_ids)
+    }
+    meta
+}
+
+/// Evaluates tail-aware sampling on a trace batch when `sample_bps < 10000`.
+/// Always retains error traces, `crimson.keep` tagged traces, and non-trace signals.
+pub fn should_keep_trace_batch(
+    sample_bps: u16,
+    signal: crimson.core.SignalKind,
+    meta: BatchMeta,
+) -> bool {
+    if signal != .Traces || sample_bps >= 10000 {
+        return true
+    }
+    if meta.has_error || meta.force_keep_tagged {
+        return true
+    }
+    if sample_bps == 0 {
+        return false
+    }
+    let cfg = crimson.pipeline.SamplingConfig {
+        keep_errors: true
+        slow_threshold_ns: 0
+        keep_tagged: true
+        normal_rate_bps: sample_bps
+    }
+    if meta.trace_ids.is_empty() {
+        return true
+    }
+    for i in 0..meta.trace_ids.len() {
+        let input = crimson.pipeline.TraceSampleInput {
+            trace_id: meta.trace_ids[i]
+            has_error: false
+            max_duration_ns: 0
+            force_keep_tagged: false
+        }
+        if crimson.pipeline.evaluate_sampling(cfg, input).is_kept() {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else if b >= 65 && b <= 70 {
+        .Some(b - 55)
+    } else {
+        .None
+    }
+}
+
+priv fn url_decode_simple(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 43 {
+            out.push_byte(32u8)
+            i += 1
+        } else if b == 37 && i + 2 < bytes.len() {
+            if hex_nibble(bytes[i + 1]) is .Some(hi) {
+                if hex_nibble(bytes[i + 2]) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => raw.clone()
+    }
+}
+
+/// Parses HTTP query strings (e.g. `text=needle&service=api&limit=10`) into `LiveQueryParams`.
+pub fn parse_live_query_params(query: str) -> LiveQueryParams {
+    let params = LiveQueryParams.default()
+    if query.is_empty() {
+        return params
+    }
+    let q = if query.starts_with("?") { query[1..query.len()].clone() } else { query.clone() }
+    let parts = q.split("&")
+    for i in 0..parts.len() {
+        let kv = parts[i]
+        if kv.is_empty() {
+            continue
+        }
+        let eq = kv.find("=") catch { NotFound => continue }
+        let k = kv[0..eq].clone()
+        let v = url_decode_simple(kv[(eq + 1)..kv.len()].clone())
+        match k {
+            "text" | "q" | "query" => { params.text = v }
+            "service" => { params.service = v }
+            "trace_id" | "trace" => { params.trace_id = v }
+            "limit" => {
+                let n_opt: Option<u64> = try std.num.parse_u64(v)
+                if n_opt is .Some(n) {
+                    params.limit = std.num.clamp(n, 1u64, 500u64)
+                }
+            }
+            _ => {}
+        }
+    }
+    params
+}
+
+priv fn json_field_str(raw: [u8], key: str) -> str {
+    let cur = std.json.Cursor.new(raw)
+    match try cur.field(key) {
+        .Ok(fc) => match try fc.as_str() {
+            .Ok(s) => s.clone()
+            .Err(_) => ""
+        }
+        .Err(_) => ""
+    }
+}
+
+/// Parses MCP tool call JSON arguments into `LiveQueryParams` (safe defaults if omitted).
+pub fn parse_mcp_query_params(arguments_raw: str) -> LiveQueryParams {
+    let params = LiveQueryParams.default()
+    let trimmed = arguments_raw.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return params
+    }
+    let raw: [u8] = trimmed
+    let text = json_field_str(raw, "text")
+    if !text.is_empty() {
+        params.text = text
+    } else {
+        let q = json_field_str(raw, "query")
+        if !q.is_empty() {
+            params.text = q
+        }
+    }
+    let svc = json_field_str(raw, "service")
+    if !svc.is_empty() {
+        params.service = svc
+    }
+    let tid = json_field_str(raw, "trace_id")
+    if !tid.is_empty() {
+        params.trace_id = tid
+    }
+    let cur = std.json.Cursor.new(raw)
+    if (try cur.field("limit")) is .Ok(lc) {
+        if (try lc.as_u64()) is .Ok(n) {
+            params.limit = std.num.clamp(n, 1u64, 500u64)
+        }
+    }
+    params
+}
+
+test "ingest_meta drops only low-severity batches and keeps mixed or error batches" {
+    let low_json = b"{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"severityText\":\"DEBUG\",\"body\":{\"stringValue\":\"tick\"}}]}]}]}"
+    let mixed_json = b"{\"logRecords\":[{\"severityText\":\"DEBUG\"},{\"severityText\":\"ERROR\"}]}"
+    assert should_drop_log_batch(.Some(.Info), .Logs, low_json)
+    assert !should_drop_log_batch(.Some(.Info), .Logs, mixed_json)
+    assert !should_drop_log_batch(.Some(.Debug), .Logs, low_json)
+    assert !should_drop_log_batch(.None, .Logs, low_json)
+}
+
+test "ingest_meta extracts service.name, traceId, and enforces tail-aware sampling" {
+    let json = b"{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0123456789abcdef0011223344556677\",\"name\":\"pay\"}]}]}]}"
+    let meta = extract_batch_meta(.Traces, json, 16)
+    assert meta.service_name == "checkout"
+    assert meta.trace_ids.len() == 1
+    assert !meta.has_error
+    assert should_keep_trace_batch(10000, .Traces, meta)
+    assert !should_keep_trace_batch(0, .Traces, meta)
+
+    let err_json = b"{\"status\":{\"code\":\"STATUS_CODE_ERROR\"},\"traceId\":\"0123456789abcdef0011223344556677\"}"
+    let emeta = extract_batch_meta(.Traces, err_json, 16)
+    assert emeta.has_error
+    assert should_keep_trace_batch(0, .Traces, emeta)
+}
+
+/// Checks whether `token` is a noisy OTLP/JSON boilerplate word excluded from `token_index`.
+@inline
+priv fn is_boilerplate_token(tok: str) -> bool {
+    match tok {
+        "true" | "false" | "null" | "name" | "value" | "key" | "body" | "time"
+        | "resource" | "resourcespans" | "resourcelogs" | "resourcemetrics"
+        | "scopespans" | "scopelogs" | "scopemetrics" | "logrecords" | "spans"
+        | "attributes" | "stringvalue" | "intvalue" | "doublevalue" | "boolvalue"
+        | "severitytext" | "severitynumber" | "traceid" | "spanid" | "parentspanid"
+        | "starttimenano" | "endtimenano" | "timeunixnano" | "status" | "code"
+        | "service" | "streams" | "values" => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+/// Extracts up to `max_tokens` unique lowercase ASCII tokens (`len 3..=32`) for the
+/// Roaring64 inverted `token_index`, skipping JSON/OTLP boilerplate keys.
+pub fn extract_search_tokens(payload: [u8], max_tokens: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if payload.is_empty() || max_tokens == 0 {
+        return out
+    }
+    let n = payload.len()
+    let cap = if n > 16_384 { 16_384 } else { n }
+    let i: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(32)
+    while i < cap && out.len() < max_tokens {
+        while i < cap && !is_token_char(payload[i]) {
+            i += 1
+        }
+        let t0 = i
+        while i < cap && is_token_char(payload[i]) {
+            i += 1
+        }
+        let tlen = i - t0
+        if tlen < 3 || tlen > 32 {
+            continue
+        }
+        // Skip pure hex trace/span IDs (already indexed in `trace_index`).
+        let has_alpha = false
+        buf.clear()
+        for j in t0..i {
+            let lb = ascii_lower_byte(payload[j])
+            if lb >= 97 && lb <= 122 {
+                has_alpha = true
+            }
+            buf.push_byte(lb)
+        }
+        if !has_alpha {
+            continue
+        }
+        if (try buf.to_str()) is .Ok(tok) {
+            if is_boilerplate_token(tok) {
+                continue
+            }
+            let dup = for k in 0..out.len() {
+                if out[k] == tok {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `filter` is a single clean searchable token suitable for `token_index`.
+pub fn normalize_single_token(filter: str) -> Option<str> {
+    let trimmed = filter.trim()
+    let bytes: [u8] = trimmed
+    if bytes.len() < 3 || bytes.len() > 32 {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    let has_alpha = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !is_token_char(b) {
+            return .None
+        }
+        let lb = ascii_lower_byte(b)
+        if lb >= 97 && lb <= 122 {
+            has_alpha = true
+        }
+        buf.push_byte(lb)
+    }
+    if !has_alpha {
+        return .None
+    }
+    match try buf.to_str() {
+        .Ok(tok) => if is_boilerplate_token(tok) { .None } else { .Some(tok) }
+        .Err(_) => .None
+    }
+}
+
+test "parse_live_query_params and parse_mcp_query_params parse filters cleanly" {
+    let qp = parse_live_query_params("text=hello+world%21&service=orders&trace_id=abc&limit=25")
+    assert qp.text == "hello world!"
+    assert qp.service == "orders"
+    assert qp.trace_id == "abc"
+    assert qp.limit == 25
+
+    let mp = parse_mcp_query_params("{\"query\":\"timeout\",\"service\":\"payments\",\"trace_id\":\"0123\",\"limit\":10}")
+    assert mp.text == "timeout"
+    assert mp.service == "payments"
+    assert mp.trace_id == "0123"
+    assert mp.limit == 10
+}
+
+test "extract_search_tokens skips OTLP boilerplate and extracts normalized rare tokens" {
+    let raw = b"{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"Checkout Timeout needle_token 12345\"}}]}]}]}"
+    let toks = extract_search_tokens(raw, 16)
+    assert toks.contains("checkout")
+    assert toks.contains("timeout")
+    assert toks.contains("needle_token")
+    assert !toks.contains("resourcelogs")
+    assert !toks.contains("severitytext")
+    assert !toks.contains("12345")
+    assert normalize_single_token("  Needle_Token ") == .Some("needle_token")
+    assert normalize_single_token("two words").is_none()
+}

@@ -1,12 +1,13 @@
 namespace crimson.db.sqlite
 
 priv const INSERT_BATCH_PREFIX: str = "INSERT OR IGNORE INTO telemetry_batches (node_instance_id, batch_seq, day_key, signal, schema_version, compression, raw_len, payload, trace_filter) VALUES "
+priv const INSERT_ROLLUP_PREFIX: str = "INSERT OR IGNORE INTO batch_rollups (node_instance_id, batch_seq, day_key, min_received_ns, max_received_ns, max_severity, max_span_duration_ns, red_json, latency_kll) VALUES "
 priv const COLS_PER_BATCH: u64 = 9
 priv const MAX_MULTI_INSERT_ROWS: u64 = 64
 
-priv fn build_multi_insert_sql(mut out: std.bytes.Bytes, rows: u64) {
+priv fn build_multi_insert_sql_with_prefix(mut out: std.bytes.Bytes, prefix: str, rows: u64) {
     out.clear()
-    out.push_str(INSERT_BATCH_PREFIX)
+    out.push_str(prefix)
     let param_idx: u64 = 1
     for r in 0..rows {
         if r > 0 {
@@ -22,6 +23,55 @@ priv fn build_multi_insert_sql(mut out: std.bytes.Bytes, rows: u64) {
             param_idx += 1
         }
         out.push_byte(41u8)
+    }
+}
+
+priv fn build_multi_insert_sql(mut out: std.bytes.Bytes, rows: u64) {
+    build_multi_insert_sql_with_prefix(mut out, INSERT_BATCH_PREFIX, rows)
+}
+
+@inline
+priv fn severity_to_i64(s: crimson.core.Severity) -> i64 {
+    match s {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Fatal => 5
+    }
+}
+
+priv fn encode_red_json(red: [crimson.db.ServiceRollup]) -> str {
+    if red.is_empty() {
+        return "[]"
+    }
+    let out = std.bytes.Bytes.with_capacity(red.len() * 96)
+    out.push_byte(91u8)
+    for i in 0..red.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        let r = red[i]
+        out.push_str("{\"service\":")
+        std.json.push_str_with(mut out, r.service, std.json.PutStrOptions {})
+        out.push_str(",\"env\":")
+        std.json.push_str_with(mut out, r.environment, std.json.PutStrOptions {})
+        out.push_str(",\"version\":")
+        std.json.push_str_with(mut out, r.version, std.json.PutStrOptions {})
+        out.push_str(",\"requests\":")
+        out.push_u64(r.counts.requests)
+        out.push_str(",\"errors\":")
+        out.push_u64(r.counts.errors)
+        out.push_str(",\"total_duration_ns\":")
+        out.push_u64(r.counts.total_duration_ns)
+        out.push_str(",\"max_duration_ns\":")
+        out.push_u64(r.counts.max_duration_ns)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    out.to_str() catch {
+        std.Malformed { .. } => "[]"
     }
 }
 
@@ -59,9 +109,29 @@ pub linear struct SqliteDriver {
     pub path: str
     priv db: bsqlite.Database
     priv insert_sql_full: str
+    priv rollup_sql_full: str
     priv sql_scratch: std.bytes.Bytes
     priv params_scratch: Vec<bsqlite.OwnedVal>
     priv batch_scratch: Vec<crimson.db.TelemetryBatch>
+}
+
+/// Opens an existing SQLite database in read-only mode (safe alongside a WAL writer).
+pub fn SqliteDriver.open_ro(path: str) -> SqliteDriver needs { std.sys.Fs } fails { crimson.core.Error } {
+    if path.trim().is_empty() {
+        fail crimson.core.Error.invalid_config("SQLite database path must not be empty")
+    }
+    let db = bsqlite.Database.open(path) catch {
+        e => fail bsqlite_err("bsqlite open_ro failed for '${path}'", e)
+    }
+    SqliteDriver {
+        path: path.clone()
+        db: move db
+        insert_sql_full: ""
+        rollup_sql_full: ""
+        sql_scratch: std.bytes.Bytes.new()
+        params_scratch: Vec.new<bsqlite.OwnedVal>()
+        batch_scratch: Vec.new<crimson.db.TelemetryBatch>()
+    }
 }
 
 /// Opens (or creates lazily) the SQLite database at `path`, sets busy timeout,
@@ -101,12 +171,18 @@ pub fn SqliteDriver.open(
     let insert_sql_full = full_buf.to_str() catch {
         std.Malformed { .. } => fail crimson.core.Error.storage("failed to build multi-row INSERT SQL")
     }
+    let rollup_buf = std.bytes.Bytes.with_capacity(INSERT_ROLLUP_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 36)
+    build_multi_insert_sql_with_prefix(mut rollup_buf, INSERT_ROLLUP_PREFIX, MAX_MULTI_INSERT_ROWS)
+    let rollup_sql_full = rollup_buf.to_str() catch {
+        std.Malformed { .. } => fail crimson.core.Error.storage("failed to build multi-row rollup SQL")
+    }
 
     SqliteDriver {
         path: path.clone()
         db: move db
         insert_sql_full: insert_sql_full
-        sql_scratch: std.bytes.Bytes.with_capacity(INSERT_BATCH_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 36)
+        rollup_sql_full: rollup_sql_full
+        sql_scratch: std.bytes.Bytes.with_capacity(INSERT_ROLLUP_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 36)
         params_scratch: Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
         batch_scratch: Vec.with_capacity<crimson.db.TelemetryBatch>(MAX_MULTI_INSERT_ROWS)
     }
@@ -118,6 +194,7 @@ pub fn SqliteDriver.close(move d: SqliteDriver) needs { std.sys.Fs } {
         path: _,
         db,
         insert_sql_full: _,
+        rollup_sql_full: _,
         sql_scratch: _,
         params_scratch: _,
         batch_scratch: _,
@@ -165,7 +242,24 @@ priv fn push_batch_params_borrowed(mut params: Vec<bsqlite.OwnedVal>, b: crimson
 }
 
 @inline
-priv fn push_batch_params_owned(mut params: Vec<bsqlite.OwnedVal>, move b: crimson.db.TelemetryBatch) {
+priv fn push_rollup_params_borrowed(mut params: Vec<bsqlite.OwnedVal>, b: crimson.db.TelemetryBatch) {
+    params.push(bsqlite.OwnedVal.text(b.id.node_instance_id))
+    params.push(bsqlite.OwnedVal.Int(b.id.batch_seq.value.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(day_to_i64(b.day)))
+    params.push(bsqlite.OwnedVal.Int(b.rollup.min_received_ns.raw.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(b.rollup.max_received_ns.raw.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(severity_to_i64(b.rollup.max_severity)))
+    params.push(bsqlite.OwnedVal.Int(b.rollup.max_span_duration_ns.to_i64()))
+    params.push(bsqlite.OwnedVal.text(encode_red_json(b.rollup.red.view_of())))
+    params.push(bsqlite.OwnedVal.blob(b.rollup.latency_kll_bytes.view_of()))
+}
+
+@inline
+priv fn push_batch_params_owned(
+    mut params: Vec<bsqlite.OwnedVal>,
+    mut rollup_params: Vec<bsqlite.OwnedVal>,
+    move b: crimson.db.TelemetryBatch,
+) {
     let crimson.db.TelemetryBatch {
         id,
         day,
@@ -174,22 +268,34 @@ priv fn push_batch_params_owned(mut params: Vec<bsqlite.OwnedVal>, move b: crims
         compression,
         payload,
         raw_len,
-        rollup: _,
+        rollup,
         trace_filter_bytes,
     } = b
+    let day_i64 = day_to_i64(day)
+    let seq_i64 = id.batch_seq.value.to_i64()
     params.push(bsqlite.OwnedVal.text(id.node_instance_id))
-    params.push(bsqlite.OwnedVal.Int(id.batch_seq.value.to_i64()))
-    params.push(bsqlite.OwnedVal.Int(day_to_i64(day)))
+    params.push(bsqlite.OwnedVal.Int(seq_i64))
+    params.push(bsqlite.OwnedVal.Int(day_i64))
     params.push(bsqlite.OwnedVal.Int(signal_to_i64(signal)))
     params.push(bsqlite.OwnedVal.Int(schema_version.to_i64()))
     params.push(bsqlite.OwnedVal.Int(compression_to_i64(compression)))
     params.push(bsqlite.OwnedVal.Int(raw_len.to_i64()))
     params.push(bsqlite.OwnedVal.Blob(move payload))
     params.push(bsqlite.OwnedVal.Blob(move trace_filter_bytes))
+
+    rollup_params.push(bsqlite.OwnedVal.text(id.node_instance_id))
+    rollup_params.push(bsqlite.OwnedVal.Int(seq_i64))
+    rollup_params.push(bsqlite.OwnedVal.Int(day_i64))
+    rollup_params.push(bsqlite.OwnedVal.Int(rollup.min_received_ns.raw.to_i64()))
+    rollup_params.push(bsqlite.OwnedVal.Int(rollup.max_received_ns.raw.to_i64()))
+    rollup_params.push(bsqlite.OwnedVal.Int(severity_to_i64(rollup.max_severity)))
+    rollup_params.push(bsqlite.OwnedVal.Int(rollup.max_span_duration_ns.to_i64()))
+    rollup_params.push(bsqlite.OwnedVal.text(encode_red_json(rollup.red.view_of())))
+    rollup_params.push(bsqlite.OwnedVal.Blob(move rollup.latency_kll_bytes))
 }
 
-/// Persists borrowed telemetry batches idempotently inside a single SQLite transaction
-/// using chunked multi-row `INSERT OR IGNORE` and reused SQL/parameter buffers.
+/// Persists borrowed telemetry batches and their rollup notes atomically (STR-03) inside a
+/// single SQLite transaction using chunked multi-row `INSERT OR IGNORE` and reused buffers.
 pub fn SqliteDriver.write_batches(
     mut d: SqliteDriver,
     batches: [crimson.db.TelemetryBatch],
@@ -198,8 +304,10 @@ pub fn SqliteDriver.write_batches(
         return crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
     }
     let full_sql = d.insert_sql_full.clone()
+    let full_rollup_sql = d.rollup_sql_full.clone()
     let sql_buf = std.mem.take(mut d.sql_scratch)
     let params = std.mem.take(mut d.params_scratch)
+    let rollup_params = Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
     let inserted: u64 = 0
     let deduplicated: u64 = 0
     let total = batches.len()
@@ -211,17 +319,28 @@ pub fn SqliteDriver.write_batches(
                 let rem = total - offset
                 let chunk = if rem > MAX_MULTI_INSERT_ROWS { MAX_MULTI_INSERT_ROWS } else { rem }
                 params.clear()
+                rollup_params.clear()
                 for j in 0..chunk {
-                    push_batch_params_borrowed(mut params, batches[offset + j])
+                    let b = batches[offset + j]
+                    push_batch_params_borrowed(mut params, b)
+                    push_rollup_params_borrowed(mut rollup_params, b)
                 }
                 let ch = if chunk == MAX_MULTI_INSERT_ROWS {
-                    tx.exec_params(full_sql, params.view_of())?
+                    let c = tx.exec_params(full_sql, params.view_of())?
+                    let _ = tx.exec_params(full_rollup_sql, rollup_params.view_of())?
+                    c
                 } else {
                     build_multi_insert_sql(mut sql_buf, chunk)
                     let sql = sql_buf.to_str() catch {
                         std.Malformed { .. } => fail bsqlite.Error.Usage
                     }
-                    tx.exec_params(sql, params.view_of())?
+                    let c = tx.exec_params(sql, params.view_of())?
+                    build_multi_insert_sql_with_prefix(mut sql_buf, INSERT_ROLLUP_PREFIX, chunk)
+                    let rsql = sql_buf.to_str() catch {
+                        std.Malformed { .. } => fail bsqlite.Error.Usage
+                    }
+                    let _ = tx.exec_params(rsql, rollup_params.view_of())?
+                    c
                 }
                 let ins = if ch < 0 { 0u64 } else { ch.to_u64() }
                 inserted += ins
@@ -242,9 +361,8 @@ pub fn SqliteDriver.write_batches(
     }
 }
 
-/// Drains `batches` into SQLite idempotently inside a single transaction using chunked
-/// multi-row `INSERT OR IGNORE` and zero-copy moves of `payload` and `trace_filter_bytes`.
-/// Reuses `d`'s internal scratch vector so `batches` retains an empty pre-allocated buffer.
+/// Drains `batches` and their rollup notes atomically (STR-03) inside a single transaction
+/// using chunked multi-row `INSERT OR IGNORE` and zero-copy moves of payload/filter/KLL blobs.
 pub fn SqliteDriver.write_batches_drain(
     mut d: SqliteDriver,
     mut batches: Vec<crimson.db.TelemetryBatch>,
@@ -252,13 +370,13 @@ pub fn SqliteDriver.write_batches_drain(
     if batches.is_empty() {
         return crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
     }
-    // Swap `batches` with pre-allocated scratch so the caller keeps a warm empty Vec.
     let warm = std.mem.take(mut d.batch_scratch)
     let drained = std.mem.replace(mut batches, move warm)
-    let total = drained.len()
     let full_sql = d.insert_sql_full.clone()
+    let full_rollup_sql = d.rollup_sql_full.clone()
     let sql_buf = std.mem.take(mut d.sql_scratch)
     let params = std.mem.take(mut d.params_scratch)
+    let rollup_params = Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
     let inserted: u64 = 0
     let deduplicated: u64 = 0
 
@@ -266,16 +384,18 @@ pub fn SqliteDriver.write_batches_drain(
         d.db.transaction { mut tx =>
             let chunk_count: u64 = 0
             for b in move drained {
-                push_batch_params_owned(mut params, move b)
+                push_batch_params_owned(mut params, mut rollup_params, move b)
                 chunk_count += 1
                 if chunk_count == MAX_MULTI_INSERT_ROWS {
                     let ch = tx.exec_params(full_sql, params.view_of())?
+                    let _ = tx.exec_params(full_rollup_sql, rollup_params.view_of())?
                     let ins = if ch < 0 { 0u64 } else { ch.to_u64() }
                     inserted += ins
                     if chunk_count > ins {
                         deduplicated += chunk_count - ins
                     }
                     params.clear()
+                    rollup_params.clear()
                     chunk_count = 0
                 }
             }
@@ -285,12 +405,18 @@ pub fn SqliteDriver.write_batches_drain(
                     std.Malformed { .. } => fail bsqlite.Error.Usage
                 }
                 let ch = tx.exec_params(sql, params.view_of())?
+                build_multi_insert_sql_with_prefix(mut sql_buf, INSERT_ROLLUP_PREFIX, chunk_count)
+                let rsql = sql_buf.to_str() catch {
+                    std.Malformed { .. } => fail bsqlite.Error.Usage
+                }
+                let _ = tx.exec_params(rsql, rollup_params.view_of())?
                 let ins = if ch < 0 { 0u64 } else { ch.to_u64() }
                 inserted += ins
                 if chunk_count > ins {
                     deduplicated += chunk_count - ins
                 }
                 params.clear()
+                rollup_params.clear()
             }
             crimson.db.WriteOutcome { inserted: inserted, deduplicated: deduplicated }
         }?

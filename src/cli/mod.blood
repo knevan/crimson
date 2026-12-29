@@ -31,16 +31,44 @@ pub enum Command {
     Version
 }
 
-/// Parsed CLI invocation including subcommand, output format, and server runtime flags.
+/// Parsed CLI invocation including subcommand, output format, query filters, and server flags.
 pub struct ParsedCli {
     pub command: Command
     pub format: OutputFormat
     pub host: str
     pub port: Option<u16>
+    pub grpc_port: u16 = 0
     pub data_dir: str
     pub allow_insecure: bool
     pub auth_token_env: str
     pub shards: u64 = 0
+    pub flush_interval_ms: u64 = crimson.server.DEFAULT_FLUSH_INTERVAL_MS
+    pub flush_batch_size: u64 = crimson.server.DEFAULT_FLUSH_BATCH_SIZE
+    pub drop_logs_below: Option<crimson.core.Severity> = .None
+    pub sample_traces_bps: u16 = 10000
+    pub retention_days: u32 = 0
+    pub host_metrics_enabled: bool = false
+    pub config_path: Option<str> = .None
+    pub webhook_url: Option<str> = .None
+    pub allow_http_probes: bool = false
+    pub allow_private_probes: bool = false
+    pub limit: u64 = 50
+    pub service: str = ""
+    pub trace_id: str = ""
+    pub text: str = ""
+    pub sql: str = ""
+}
+
+priv fn parse_severity(s: str) -> Option<crimson.core.Severity> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "trace" => .Some(.Trace)
+        "debug" => .Some(.Debug)
+        "info" => .Some(.Info)
+        "warn" | "warning" => .Some(.Warn)
+        "error" => .Some(.Error)
+        "fatal" => .Some(.Fatal)
+        _ => .None
+    }
 }
 
 pub fn parse_command(args: Vec<str>) -> Command {
@@ -52,10 +80,26 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
     let cmd_str = ""
     let host = "127.0.0.1"
     let port: Option<u16> = .None
+    let grpc_port: u16 = 0
     let data_dir = "./data"
     let allow_insecure = false
     let auth_token_env = ""
     let shards: u64 = 0
+    let flush_interval_ms = crimson.server.DEFAULT_FLUSH_INTERVAL_MS
+    let flush_batch_size = crimson.server.DEFAULT_FLUSH_BATCH_SIZE
+    let drop_logs_below: Option<crimson.core.Severity> = .None
+    let sample_traces_bps: u16 = 10000
+    let retention_days: u32 = 0
+    let host_metrics_enabled = false
+    let config_path: Option<str> = .None
+    let webhook_url: Option<str> = .None
+    let allow_http_probes = false
+    let allow_private_probes = false
+    let limit: u64 = 50
+    let service = ""
+    let trace_id = ""
+    let text = ""
+    let sql = ""
 
     let i: u64 = 0
     while i < args.len() {
@@ -64,6 +108,18 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
             format = .Json
         } else if a == "--allow-insecure-non-loopback" {
             allow_insecure = true
+        } else if a == "--host-metrics" {
+            host_metrics_enabled = true
+        } else if a == "--allow-http-probes" {
+            allow_http_probes = true
+        } else if a == "--allow-private-probes" {
+            allow_private_probes = true
+        } else if a == "--config" && i + 1 < args.len() {
+            i += 1
+            config_path = .Some(args[i].clone())
+        } else if a == "--webhook-url" && i + 1 < args.len() {
+            i += 1
+            webhook_url = .Some(args[i].clone())
         } else if a == "--host" && i + 1 < args.len() {
             i += 1
             host = args[i].clone()
@@ -75,12 +131,66 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
                     port = .Some(p.to_u16())
                 }
             }
+        } else if a == "--grpc-port" && i + 1 < args.len() {
+            i += 1
+            let p_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if p_opt is .Some(p) {
+                if p <= 65535 {
+                    grpc_port = p.to_u16()
+                }
+            }
         } else if a == "--shards" && i + 1 < args.len() {
             i += 1
             let s_opt: Option<u64> = try std.num.parse_u64(args[i])
             if s_opt is .Some(s) {
                 shards = s
             }
+        } else if a == "--flush-interval-ms" && i + 1 < args.len() {
+            i += 1
+            let v_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if v_opt is .Some(v) {
+                if v > 0 { flush_interval_ms = v }
+            }
+        } else if a == "--flush-batch-size" && i + 1 < args.len() {
+            i += 1
+            let v_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if v_opt is .Some(v) {
+                if v > 0 { flush_batch_size = v }
+            }
+        } else if a == "--drop-logs-below" && i + 1 < args.len() {
+            i += 1
+            drop_logs_below = parse_severity(args[i])
+        } else if a == "--sample-traces" && i + 1 < args.len() {
+            i += 1
+            let f_opt: Option<f64> = try std.num.parse_f64(args[i])
+            if f_opt is .Some(rate) {
+                let clamped = if rate < 0.0 { 0.0 } else if rate > 1.0 { 1.0 } else { rate }
+                sample_traces_bps = (clamped * 10000.0).to_u64().to_u16()
+            }
+        } else if a == "--retention-days" && i + 1 < args.len() {
+            i += 1
+            let v_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if v_opt is .Some(v) {
+                retention_days = std.num.min(v, 36500u64).to_u32()
+            }
+        } else if a == "--limit" && i + 1 < args.len() {
+            i += 1
+            let v_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if v_opt is .Some(v) {
+                if v > 0 { limit = v }
+            }
+        } else if a == "--service" && i + 1 < args.len() {
+            i += 1
+            service = args[i].clone()
+        } else if a == "--trace" && i + 1 < args.len() {
+            i += 1
+            trace_id = args[i].clone()
+        } else if a == "--text" && i + 1 < args.len() {
+            i += 1
+            text = args[i].clone()
+        } else if a == "--sql" && i + 1 < args.len() {
+            i += 1
+            sql = args[i].clone()
         } else if a == "--data-dir" && i + 1 < args.len() {
             i += 1
             data_dir = args[i].clone()
@@ -89,6 +199,10 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
             auth_token_env = args[i].clone()
         } else if cmd_str.is_empty() {
             cmd_str = a
+        } else if cmd_str == "service" && service.is_empty() {
+            service = a
+        } else if cmd_str == "query" && sql.is_empty() {
+            sql = a
         }
         i += 1
     }
@@ -138,10 +252,26 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
         format: format
         host: host
         port: port
+        grpc_port: grpc_port
         data_dir: data_dir
         allow_insecure: allow_insecure
         auth_token_env: auth_token_env
         shards: shards
+        flush_interval_ms: flush_interval_ms
+        flush_batch_size: flush_batch_size
+        drop_logs_below: drop_logs_below
+        sample_traces_bps: sample_traces_bps
+        retention_days: retention_days
+        host_metrics_enabled: host_metrics_enabled
+        config_path: config_path
+        webhook_url: webhook_url
+        allow_http_probes: allow_http_probes
+        allow_private_probes: allow_private_probes
+        limit: limit
+        service: service
+        trace_id: trace_id
+        text: text
+        sql: sql
     }
 }
 
@@ -225,7 +355,7 @@ priv fn self_check_defaults() -> bool {
     ok_local && ok_sync && ok_day && ok_budget && ok_range && ok_counters
 }
 
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } {
     let parsed = parse_cli(std.os.args())
     let env_token: Option<std.Redacted<str>> = if parsed.auth_token_env.is_empty() {
         .None
@@ -247,7 +377,18 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
                     ingest_token: env_token
                     max_body_bytes: 4 * 1024 * 1024
                     max_connections: 256
+                    flush_interval_ms: parsed.flush_interval_ms
+                    flush_batch_size: parsed.flush_batch_size
                     shards: parsed.shards
+                    drop_logs_below: parsed.drop_logs_below
+                    sample_traces_bps: parsed.sample_traces_bps
+                    retention_days: parsed.retention_days
+                    host_metrics_enabled: parsed.host_metrics_enabled
+                    grpc_port: parsed.grpc_port
+                    config_path: parsed.config_path
+                    webhook_url: parsed.webhook_url
+                    allow_http_probes: parsed.allow_http_probes
+                    allow_private_probes: parsed.allow_private_probes
                 }
                 crimson.server.run_http_server(opts) catch {
                     err => {
@@ -305,7 +446,23 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
                 0u8
             }
             .CheckConfig => {
-                if self_check_defaults() {
+                if parsed.config_path is .Some(cfg_file) {
+                    let dotenv_path = ".env"
+                    match try crimson.config.load_config_files(cfg_file, dotenv_path) {
+                        .Ok(cfg) => {
+                            if parsed.format == .Json {
+                                std.sys.Stdio.write_out("{\"ok\":true,\"uptime_checks\":${std.text.show(cfg.uptime_checks.len())},\"alert_rules\":${std.text.show(cfg.alert_rules.len())},\"scrape_targets\":${std.text.show(cfg.scrape_targets.len())}}\n")?
+                            } else {
+                                std.sys.Stdio.write_out("ok: ${cfg_file} valid (checks: ${std.text.show(cfg.uptime_checks.len())}, rules: ${std.text.show(cfg.alert_rules.len())}, scrapes: ${std.text.show(cfg.scrape_targets.len())})\n")?
+                            }
+                            0u8
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                            1u8
+                        }
+                    }
+                } else if self_check_defaults() {
                     if parsed.format == .Json {
                         std.sys.Stdio.write_out("{\"ok\":true}\n")?
                     } else {
@@ -323,21 +480,138 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
             }
             .Help => {
                 std.sys.Stdio.write_out(
-                    "${crimson.name()} ${crimson.version()} — Turso-backed observability engine\n"
+                    "${crimson.name()} ${crimson.version()} — Pure-Blood SQLite (bsqlite) observability engine\n"
                 )?
                 std.sys.Stdio.write_out(
-                    "usage: crimson [--json] <serve|web|mcp|logs|spans|metrics|services|service|patterns|errors|deploys|uptime|slo|export|check-config|version>\n"
+                    "usage: crimson [--json] [--data-dir DIR] <serve|web|mcp|logs|spans|metrics|services|service|patterns|errors|deploys|uptime|slo|export|query|db-info|check-config|version>\n"
                 )?
                 0u8
             }
-            _ => {
-                let msg = sanitize_terminal_text("subcommand registered — wire runtime store in Phase 8")
-                if parsed.format == .Json {
-                    let payload = format_cli_result_json("null", false, true)
-                    std.sys.Stdio.write_out("${payload}\n")?
-                } else {
-                    std.sys.Stdio.write_out("${msg}\n")?
+            .Logs => {
+                let q = crimson.server.LiveQueryParams { text: parsed.text, service: parsed.service, trace_id: "", sql: "", limit: parsed.limit }
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_logs_json(mut db, q)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
                 }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Spans => {
+                let q = crimson.server.LiveQueryParams { text: parsed.text, service: parsed.service, trace_id: parsed.trace_id, sql: "", limit: parsed.limit }
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_spans_json(mut db, q)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Metrics => {
+                let q = crimson.server.LiveQueryParams { text: parsed.text, service: parsed.service, trace_id: "", sql: "", limit: parsed.limit }
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_metrics_json(mut db, q)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Services => {
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_services_json(mut db, "")? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Service => {
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_services_json(mut db, parsed.service)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Patterns => {
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_patterns_json(mut db, parsed.limit)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Errors => {
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_errors_json(mut db, parsed.limit)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Deploys => {
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_deploys_json(mut db, parsed.limit)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Uptime => {
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_uptime_json(mut db)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Slo => {
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_slo_json(mut db)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
+                0u8
+            }
+            .Export => {
+                let ndjson = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { crimson.server.query_export_ndjson(mut db, parsed.limit)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                std.sys.Stdio.write_out(ndjson)?
+                0u8
+            }
+            .Query => {
+                let sql_stmt = if parsed.sql.is_empty() {
+                    "SELECT COUNT(*) AS batches FROM telemetry_batches"
+                } else {
+                    parsed.sql
+                }
+                let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
+                    try { db.run_readonly_sql_json(sql_stmt, parsed.limit)? }
+                } catch {
+                    err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                }
+                let rendered = if parsed.format == .Json { format_cli_result_json(out, false, false) } else { sanitize_terminal_text(out) }
+                std.sys.Stdio.write_out("${rendered}\n")?
                 0u8
             }
         }
