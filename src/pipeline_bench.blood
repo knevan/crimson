@@ -1,0 +1,64 @@
+namespace crimson.benches
+
+pub fn bench_redact_in_place(mut b: std.perf.Bencher) -> u64 {
+    let template = std.bytes.of_str("Authorization: Bearer topsecret123 https://u:pass@db.local/api password=hunter2")
+    let buf = template.clone()
+    let cfg = crimson.pipeline.RedactConfig.default()
+    let total: u64 = 0
+    while b.step() {
+        for i in 0..template.len() {
+            buf[i] = template[i]
+        }
+        let s = buf.items.slice_mut(0, buf.len())
+        let st = crimson.pipeline.redact_in_place(mut s, cfg)
+        total += st.findings
+    }
+    total
+}
+
+pub fn bench_zstd_adaptive(mut b: std.perf.Bencher) -> u64 {
+    let payload = Vec.new<u8>()
+    for i in 0..1024 {
+        payload.push((i % 16).to_u8() + 65)
+    }
+    let scratch = crimson.db.CodecScratch.new()
+    let total: u64 = 0
+    while b.step() {
+        let enc = crimson.db.compress_adaptive(payload.view_of(), mut scratch)
+        total += enc.bytes.len()
+    }
+    total
+}
+
+pub fn bench_queue_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let q = crimson.core.BoundedQueue.new<u64>(16, 4096, .Reject) catch {
+        crimson.core.Error { .. } => return 0
+    }
+    let total: u64 = 0
+    let failed_acks: u64 = 0
+    while b.step() {
+        let _ = q.enqueue(1, 64)
+        let batch = q.drain_batch(1, 128)
+        let n = batch.len()
+        q.ack_in_flight(n, n * 64) catch {
+            crimson.core.Error { .. } => { failed_acks += 1 }
+        }
+        total += n
+    }
+    total + failed_acks
+}
+
+pub fn bench_trace_bloom_lookup(mut b: std.perf.Bencher) -> u64 {
+    let bloom = crimson.db.TraceBloom.new(256, 0.01, 42) catch {
+        crimson.core.Error { .. } => return 0
+    }
+    let tid = crimson.core.TraceId { hi: 0x0123456789abcdef, lo: 0x0011223344556677 }
+    bloom.insert(tid)
+    let hits: u64 = 0
+    while b.step() {
+        if bloom.may_contain(tid) {
+            hits += 1
+        }
+    }
+    hits
+}
