@@ -2,7 +2,7 @@
 
 **Single-binary observability, telemetry, uptime monitoring, and alerting engine.**
 
-No external database server, no JVM, no container stack, and no Turso Cloud / `libsql` / `sqld` dependency, just one self-contained executable written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) backed by pure-Blood **`bsqlite`** (SQLite 3, WAL) by default, with an optional native **TursoDB** (`tursodatabase/turso`, MVCC) driver isolated under [turso/](turso/). On Linux x86-64 (static musl), the prior TursoDB build was **17.37 MiB** in **~15.4 MiB** idle RAM; default `bsqlite` Linux CI numbers are pending (see [benchmarks](docs/benchmark.md)).
+No external database server, no JVM, no container stack, and no Turso Cloud / `libsql` / `sqld` dependency, just one self-contained executable written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) backed by pure-Blood **`bsqlite`** (SQLite 3, WAL) by default, with an optional native **TursoDB** (`tursodatabase/turso`, MVCC) driver isolated under [turso/](turso/). On Linux, it ships as a **6.14 MiB** static x86-64 musl binary (**5.33 MiB** ARM64) ingesting **787k spans/s** on GitHub Actions CI runners (see [benchmarks](docs/benchmark.md)).
 
 [Releases](https://github.com/knevan/crimson/releases) · [Benchmarks](docs/benchmark.md) · [Limitations](docs/limitation.md)
 
@@ -84,14 +84,14 @@ blood pkg fetch
 2. Build the default `bsqlite` release binary:
 
 ```sh
-blood build --release --opt 3 --strip-blame
+blood build --release --opt 3 --lto full --strip-blame
 ```
 
 3. Optional — cross-compile a static Linux x86-64 musl binary from Windows:
 
 ```powershell
 $env:BLOOD_MUSL_SYSROOT = "path\to\musl-sysroot"
-blood build --release --opt 3 --strip-blame --target x86_64-unknown-linux-musl -o crimson
+blood build --release --opt 3 --lto full --strip-blame --target x86_64-unknown-linux-musl -o crimson
 ```
 
 4. Optional — build the minimal-size **TursoDB** static library (`turso/vendor/lib/`) for the optional `crimson.turso` driver (see [turso/README.md](turso/README.md)):

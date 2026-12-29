@@ -46,9 +46,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install musl tools (Linux musl target)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install Linux linker tools (lld, plus musl-tools for musl target)
+        if: runner.os != 'Windows'
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            sudo apt-get install -y lld musl-tools
+          else
+            sudo apt-get install -y lld
+          fi
 
       - name: Restore cached TursoDB staticlib (min size)
         id: turso-cache
@@ -98,8 +104,8 @@ jobs:
           blood lint
           blood test
 
-      - name: Build release binary (default bsqlite)
-        run: blood build --release --opt 3 --strip-blame --target ${{ matrix.target }} -o dist/${{ matrix.artifact }}
+      - name: Build release binary (default bsqlite, max speed)
+        run: blood build --release --opt 3 --lto full --strip-blame --target ${{ matrix.target }} -o dist/${{ matrix.artifact }}
 
       - name: Upload Crimson binary artifact
         uses: actions/upload-artifact@v4
