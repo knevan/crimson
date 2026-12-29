@@ -545,23 +545,23 @@ pub fn validate_protobuf_wire(payload: [u8], max_message_bytes: u64) -> u64 fail
     field_count
 }
 
-/// Validates JSON payload UTF-8 (SIMD, zero-alloc) and leading object delimiter cleanly.
+/// Validates JSON payload UTF-8 (SIMD, zero-alloc), leading object delimiter, full RFC 8259
+/// syntax via zero-alloc `std.json.skip_value`, and rejects trailing non-whitespace bytes.
 pub fn validate_json_object(payload: [u8]) fails { crimson.core.Error } {
     std.bytes.validate_utf8(payload) catch {
         std.Malformed { .. } => fail crimson.core.Error.invalid_input("JSON payload is not valid UTF-8")
     }
     let n = payload.len()
-    let i: u64 = 0
-    while i < n {
-        let b = payload[i]
-        if b == 32 || b == 9 || b == 10 || b == 13 {
-            i += 1
-        } else {
-            break
-        }
-    }
+    let i = std.json.skip_ws(payload, 0)
     if i >= n || payload[i] != 123 {
         fail crimson.core.Error.invalid_input("OTLP JSON payload must be a JSON object")
+    }
+    std.json.skip_value(payload, mut i) catch {
+        std.json.Bad { at, .. } => fail crimson.core.Error.invalid_input("malformed JSON payload at byte ${std.text.show(at)}")
+    }
+    let end = std.json.skip_ws(payload, i)
+    if end != n {
+        fail crimson.core.Error.invalid_input("unexpected trailing bytes after JSON object")
     }
 }
 
@@ -661,6 +661,12 @@ test "handle_otlp_http accepts valid gzip/zstd protobuf and rejects malformed or
     let bad_pb: Vec<u8> = [0x0au8, 0x05, 97]
     let r_bad = handle_otlp_http("/v1/traces", "application/x-protobuf", .None, bad_pb.view_of(), limits, RedactConfig.default(), mut scratch)
     assert r_bad.status == 400
+
+    // Malformed JSON object & trailing garbage -> 400.
+    let r_bad_json = handle_otlp_http("/v1/logs", "application/json", .None, b"{not-json", limits, RedactConfig.default(), mut scratch)
+    assert r_bad_json.status == 400
+    let r_trail_json = handle_otlp_http("/v1/logs", "application/json", .None, b"{\"ok\":true} junk", limits, RedactConfig.default(), mut scratch)
+    assert r_trail_json.status == 400
 }
 
 priv fn pb_test_len_field(mut out: Vec<u8>, field_no: u8, data: [u8]) {

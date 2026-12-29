@@ -468,6 +468,10 @@ priv fn try_query_live_api(h: CrimsonHandler, path: str, query_str: str) -> Opti
         || path == "/api/slo"
         || path == "/api/v1/query_range"
         || path == "/loki/api/v1/query"
+        || path == "/loki/api/v1/query_range"
+        || path == "/api/v1/labels"
+        || path == "/api/v1/status/buildinfo"
+        || path == "/ready"
     if !is_hist {
         return .None
     }
@@ -523,14 +527,24 @@ priv fn drain_queries(
             }
         }
         let res = try {
-            if path == "/api/logs" || path == "/loki/api/v1/query" {
+            if path == "/api/logs" {
                 query_logs_json(mut db, params)?
+            } else if path == "/loki/api/v1/query" || path == "/loki/api/v1/query_range" {
+                query_loki_streams_json(mut db, params)?
+            } else if path == "/api/v1/query_range" {
+                query_prom_matrix_json(mut db, params)?
+            } else if path == "/api/v1/labels" {
+                query_prom_labels_json()
+            } else if path == "/api/v1/status/buildinfo" {
+                query_prom_buildinfo_json()
+            } else if path == "/ready" {
+                "{\"ready\":true}"
             } else if path == "/api/spans" {
                 query_spans_json(mut db, params)?
             } else if path.starts_with("/api/traces/") {
                 let tid = path[12..path.len()].clone()
                 query_spans_json(mut db, LiveQueryParams { text: params.text, service: params.service, trace_id: tid, sql: "", limit: params.limit })?
-            } else if path == "/api/metrics" || path == "/api/v1/query_range" {
+            } else if path == "/api/metrics" {
                 query_metrics_json(mut db, params)?
             } else if path == "/api/services" {
                 query_services_json(mut db, params.service)?
@@ -792,6 +806,10 @@ priv fn register_crimson_routes(mut rb: http.RouterBuilder) fails { http.RouteCo
     rb.add(.Get, "/api/slo", 23u32)?
     rb.add(.Get, "/api/v1/query_range", 24u32)?
     rb.add(.Get, "/loki/api/v1/query", 25u32)?
+    rb.add(.Get, "/loki/api/v1/query_range", 26u32)?
+    rb.add(.Get, "/api/v1/labels", 27u32)?
+    rb.add(.Get, "/api/v1/status/buildinfo", 28u32)?
+    rb.add(.Get, "/ready", 29u32)?
 }
 
 priv fn build_crimson_router() -> http.Router fails { crimson.core.Error } {

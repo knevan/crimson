@@ -366,6 +366,82 @@ pub fn dispatch_mcp_tool(
     }
 }
 
+/// Formats a Grafana-compatible Prometheus `/api/v1/query_range` matrix response from `batch_rollups`.
+pub fn query_prom_matrix_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    p: LiveQueryParams,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let rollups = db.query_rollups(if p.limit == 0 { 100u64 } else { p.limit })?
+    let metric_name = if p.text.is_empty() { "crimson_batch_max_severity" } else { p.text }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"__name__\":")
+    std.json.push_str_with(mut out, metric_name, std.json.PutStrOptions {})
+    out.push_str("},\"values\":[")
+    let emitted: u64 = 0
+    let idx = rollups.len()
+    while idx > 0 {
+        idx -= 1
+        let r = rollups[idx]
+        if emitted > 0 { out.push_byte(44u8) }
+        out.push_byte(91u8)
+        let ts_s = (r.max_received_ns / 1_000_000_000).to_f64()
+        out.push_str(std.text.show(ts_s))
+        out.push_byte(44u8)
+        std.json.push_str_with(mut out, std.text.show(r.max_severity), std.json.PutStrOptions {})
+        out.push_byte(93u8)
+        emitted += 1
+    }
+    out.push_str("]}]}}")
+    out.to_str() catch {
+        std.Malformed { at } => fail crimson.core.Error.storage("prom matrix UTF-8 error at byte ${std.text.show(at)}")
+    }
+}
+
+/// Formats a Grafana-compatible Loki `/loki/api/v1/query` & `/loki/api/v1/query_range` streams response.
+pub fn query_loki_streams_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    p: LiveQueryParams,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let filter = if !p.text.is_empty() { p.text } else { p.service }
+    let items = db.query_batches(.Some(.Logs), filter, p.limit)?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[")
+    if !items.is_empty() {
+        out.push_str("{\"stream\":{\"source\":\"crimson\"},\"values\":[")
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(44u8) }
+            let b = items[i]
+            let ts_ns = b.batch_seq * 1000
+            out.push_byte(91u8)
+            std.json.push_str_with(mut out, std.text.show(ts_ns), std.json.PutStrOptions {})
+            out.push_byte(44u8)
+            let clipped = if b.payload_text.len() > 4096 {
+                let cut = b.payload_text.floor_char_boundary(4096)
+                b.payload_text[0..cut].clone()
+            } else {
+                b.payload_text.clone()
+            }
+            std.json.push_str_with(mut out, clipped, std.json.PutStrOptions {})
+            out.push_byte(93u8)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}}")
+    out.to_str() catch {
+        std.Malformed { at } => fail crimson.core.Error.storage("loki streams UTF-8 error at byte ${std.text.show(at)}")
+    }
+}
+
+/// Formats a Grafana-compatible Prometheus `/api/v1/labels` response.
+pub fn query_prom_labels_json() -> str {
+    "{\"status\":\"success\",\"data\":[\"__name__\",\"service\",\"environment\",\"version\",\"signal\"]}"
+}
+
+/// Formats a Grafana-compatible Prometheus `/api/v1/status/buildinfo` response.
+pub fn query_prom_buildinfo_json() -> str {
+    "{\"status\":\"success\",\"data\":{\"version\":\"${crimson.version()}\",\"application\":\"crimson\",\"storage\":\"bsqlite\"}}"
+}
+
 /// Opens `data_dir/crimson.db` read-only and executes a live query closure safely.
 pub fn with_readonly_db(
     data_dir: str,

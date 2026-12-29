@@ -179,6 +179,12 @@ jobs:
           PY
           cat "bench-out/${{ matrix.target }}-e2e.json"
 
+      - name: Run stress flood & WAL crash-recovery verification
+        shell: bash
+        run: |
+          python3 scripts/stress_flood.py --bin "dist/${{ matrix.artifact }}" --clients 64 --duration-s 3 --shards 4 | tee "bench-out/${{ matrix.target }}-flood.json"
+          python3 scripts/crash_recovery_test.py --bin "dist/${{ matrix.artifact }}" --cycles 3 | tee "bench-out/${{ matrix.target }}-crash.txt"
+
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
         with:
@@ -211,8 +217,11 @@ jobs:
       - name: Run container comparison harness
         run: |
           mkdir -p compare-out
+          chmod +x bench-in/crimson-linux-x86_64-gnu || true
           docker images --format '{{.Repository}}:{{.Tag}}\t{{.Size}}' | tee compare-out/images.txt
-          echo "Note: add identical OTLP/HTTP endpoint configs per engine before publishing cross-engine scores." | tee compare-out/README.txt
+          if [ -f bench-in/crimson-linux-x86_64-gnu ]; then
+            python3 scripts/compare_engines.py --crimson-bin bench-in/crimson-linux-x86_64-gnu --out-dir compare-out
+          fi
 
       - name: Upload comparison artifact
         uses: actions/upload-artifact@v4

@@ -13,6 +13,7 @@ pub enum Command {
     Serve
     Web
     Mcp
+    Tui
     Logs
     Spans
     Metrics
@@ -52,6 +53,9 @@ pub struct ParsedCli {
     pub webhook_url: Option<str> = .None
     pub allow_http_probes: bool = false
     pub allow_private_probes: bool = false
+    pub tui_view: TuiView = .Overview
+    pub tui_once: bool = false
+    pub tui_refresh_ms: u64 = 1000
     pub limit: u64 = 50
     pub service: str = ""
     pub trace_id: str = ""
@@ -95,6 +99,9 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
     let webhook_url: Option<str> = .None
     let allow_http_probes = false
     let allow_private_probes = false
+    let tui_view: TuiView = .Overview
+    let tui_once = false
+    let tui_refresh_ms: u64 = 1000
     let limit: u64 = 50
     let service = ""
     let trace_id = ""
@@ -114,6 +121,17 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
             allow_http_probes = true
         } else if a == "--allow-private-probes" {
             allow_private_probes = true
+        } else if a == "--once" {
+            tui_once = true
+        } else if a == "--view" && i + 1 < args.len() {
+            i += 1
+            tui_view = parse_tui_view(args[i])
+        } else if a == "--refresh-ms" && i + 1 < args.len() {
+            i += 1
+            let r_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if r_opt is .Some(ms) {
+                tui_refresh_ms = ms
+            }
         } else if a == "--config" && i + 1 < args.len() {
             i += 1
             config_path = .Some(args[i].clone())
@@ -218,6 +236,8 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
         .Web
     } else if cmd_str == "mcp" {
         .Mcp
+    } else if cmd_str == "tui" {
+        .Tui
     } else if cmd_str == "logs" {
         .Logs
     } else if cmd_str == "spans" {
@@ -267,6 +287,9 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
         webhook_url: webhook_url
         allow_http_probes: allow_http_probes
         allow_private_probes: allow_private_probes
+        tui_view: tui_view
+        tui_once: tui_once
+        tui_refresh_ms: tui_refresh_ms
         limit: limit
         service: service
         trace_id: trace_id
@@ -420,6 +443,15 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
             }
             .Mcp => {
                 crimson.server.run_mcp_stdio(parsed.data_dir) catch {
+                    err => {
+                        std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                        return 1u8
+                    }
+                }
+                0u8
+            }
+            .Tui => {
+                run_tui(parsed.data_dir, parsed.tui_view, parsed.tui_once, parsed.tui_refresh_ms) catch {
                     err => {
                         std.sys.Stdio.write_out("error: ${err.format()}\n")?
                         return 1u8

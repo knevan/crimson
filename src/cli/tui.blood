@@ -1,0 +1,237 @@
+namespace crimson.cli
+
+/// Active panel displayed by the pure-Blood live terminal dashboard (`crimson tui`).
+@derive(Copy, Eq)
+pub enum TuiView {
+    Overview
+    Logs
+    Spans
+    Services
+    Uptime
+    Errors
+}
+
+pub fn parse_tui_view(raw: str) -> TuiView {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "logs" => .Logs
+        "spans" | "traces" => .Spans
+        "services" | "service" => .Services
+        "uptime" | "slo" => .Uptime
+        "errors" | "error" => .Errors
+        _ => .Overview
+    }
+}
+
+priv fn tui_view_name(v: TuiView) -> str {
+    match v {
+        .Overview => "overview"
+        .Logs => "logs"
+        .Spans => "spans"
+        .Services => "services"
+        .Uptime => "uptime"
+        .Errors => "errors"
+    }
+}
+
+priv fn push_safe_line(mut out: std.bytes.Bytes, line: str, max_len: u64) {
+    let safe = sanitize_terminal_text(line)
+    if safe.len() > max_len {
+        let cut = safe.floor_char_boundary(max_len)
+        out.push_str(safe[0..cut])
+        out.push_str("...\n")
+    } else {
+        out.push_str(safe)
+        out.push_byte(10u8)
+    }
+}
+
+/// Renders one ANSI frame of the Crimson terminal dashboard from a read-only `bsqlite` snapshot.
+/// Zero `ffi`: works identically on Windows, Linux, ARM64, and static musl builds.
+pub fn render_tui_frame(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    view: TuiView,
+    clear_screen: bool,
+) -> str needs { std.sys.Fs } fails { crimson.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    if clear_screen {
+        out.push_str("\x1b[2J\x1b[H")
+    }
+    let batches = db.batch_count() catch { crimson.core.Error { .. } => 0 }
+    let bytes = db.total_bytes() catch { crimson.core.Error { .. } => 0 }
+    let mode = db.journal_mode() catch { crimson.core.Error { .. } => "wal" }
+    let uptime = db.query_uptime() catch { crimson.core.Error { .. } => [] }
+    let healthy: u64 = 0
+    for i in 0..uptime.len() {
+        if uptime[i].state == "healthy" || !uptime[i].open_incident {
+            healthy += 1
+        }
+    }
+    let incs = db.query_incidents(5) catch { crimson.core.Error { .. } => [] }
+    let errs = db.query_errors(5) catch { crimson.core.Error { .. } => [] }
+
+    // Header banner (ANSI bold crimson)
+    out.push_str("\x1b[1;31mCrimson ")
+    out.push_str(crimson.version())
+    out.push_str("\x1b[0m  |  view: \x1b[1m")
+    out.push_str(tui_view_name(view))
+    out.push_str("\x1b[0m  |  engine: bsqlite (")
+    out.push_str(mode)
+    out.push_str(")  |  batches: ")
+    out.push_u64(batches)
+    out.push_str("  |  bytes: ")
+    out.push_u64(bytes)
+    out.push_str("  |  uptime: ")
+    out.push_u64(healthy)
+    out.push_str("/")
+    out.push_u64(uptime.len())
+    out.push_str("\n")
+    out.push_str("--------------------------------------------------------------------------------\n")
+
+    match view {
+        .Overview => {
+            out.push_str("\x1b[1m[Uptime & Incidents]\x1b[0m\n")
+            if uptime.is_empty() {
+                out.push_str("  (no checks recorded)\n")
+            } else {
+                let lim = std.num.min(uptime.len(), 6u64)
+                for i in 0..lim {
+                    let c = uptime[i]
+                    let badge = if c.open_incident { "\x1b[31mDOWN\x1b[0m" } else { "\x1b[32mOK  \x1b[0m" }
+                    out.push_str("  ")
+                    out.push_str(badge)
+                    out.push_str("  ")
+                    push_safe_line(mut out, c.check_id, 60)
+                }
+            }
+            if !incs.is_empty() {
+                out.push_str("  Recent incident: ")
+                push_safe_line(mut out, "${incs[0].source_id}: ${incs[0].summary}", 70)
+            }
+
+            out.push_str("\n\x1b[1m[Recent Logs]\x1b[0m\n")
+            let logs = db.query_batches(.Some(.Logs), "", 5) catch { crimson.core.Error { .. } => [] }
+            if logs.is_empty() {
+                out.push_str("  (no log batches)\n")
+            } else {
+                for i in 0..logs.len() {
+                    out.push_str("  #")
+                    out.push_u64(logs[i].batch_seq)
+                    out.push_str(" ")
+                    push_safe_line(mut out, logs[i].payload_text, 96)
+                }
+            }
+
+            out.push_str("\n\x1b[1m[Recent Spans]\x1b[0m\n")
+            let spans = db.query_batches(.Some(.Traces), "", 5) catch { crimson.core.Error { .. } => [] }
+            if spans.is_empty() {
+                out.push_str("  (no trace batches)\n")
+            } else {
+                for i in 0..spans.len() {
+                    out.push_str("  #")
+                    out.push_u64(spans[i].batch_seq)
+                    out.push_str(" ")
+                    push_safe_line(mut out, spans[i].payload_text, 96)
+                }
+            }
+
+            out.push_str("\n\x1b[1m[Error Groups]\x1b[0m count=")
+            out.push_u64(errs.len())
+            out.push_byte(10u8)
+            for i in 0..errs.len() {
+                out.push_str("  ")
+                push_safe_line(mut out, "${errs[i].service} [${errs[i].state}] x${std.text.show(errs[i].event_count)} ${errs[i].fingerprint}", 96)
+            }
+        }
+        .Logs => {
+            out.push_str("\x1b[1m[Logs]\x1b[0m\n")
+            let logs = db.query_batches(.Some(.Logs), "", 25) catch { crimson.core.Error { .. } => [] }
+            for i in 0..logs.len() {
+                out.push_str("  #")
+                out.push_u64(logs[i].batch_seq)
+                out.push_str(" (")
+                out.push_u64(logs[i].raw_len)
+                out.push_str("B) ")
+                push_safe_line(mut out, logs[i].payload_text, 120)
+            }
+            if logs.is_empty() { out.push_str("  (no log batches)\n") }
+        }
+        .Spans => {
+            out.push_str("\x1b[1m[Traces / Spans]\x1b[0m\n")
+            let spans = db.query_batches(.Some(.Traces), "", 25) catch { crimson.core.Error { .. } => [] }
+            for i in 0..spans.len() {
+                out.push_str("  #")
+                out.push_u64(spans[i].batch_seq)
+                out.push_str(" (")
+                out.push_u64(spans[i].raw_len)
+                out.push_str("B) ")
+                push_safe_line(mut out, spans[i].payload_text, 120)
+            }
+            if spans.is_empty() { out.push_str("  (no trace batches)\n") }
+        }
+        .Services => {
+            out.push_str("\x1b[1m[Services (batch_rollups)]\x1b[0m\n")
+            let svcs = crimson.server.query_services_json(mut db, "")?
+            push_safe_line(mut out, svcs, 1600)
+        }
+        .Uptime => {
+            out.push_str("\x1b[1m[Uptime Checks & Incidents]\x1b[0m\n")
+            for i in 0..uptime.len() {
+                let c = uptime[i]
+                let badge = if c.open_incident { "\x1b[31mDOWN\x1b[0m" } else { "\x1b[32mOK  \x1b[0m" }
+                out.push_str("  ")
+                out.push_str(badge)
+                out.push_str(" ")
+                push_safe_line(mut out, "${c.check_id} fails=${std.text.show(c.consecutive_failures)} ok=${std.text.show(c.consecutive_successes)}", 100)
+            }
+            for i in 0..incs.len() {
+                out.push_str("  INC ")
+                push_safe_line(mut out, "${incs[i].source_id} ${incs[i].summary}", 100)
+            }
+            if uptime.is_empty() { out.push_str("  (no checks recorded)\n") }
+        }
+        .Errors => {
+            out.push_str("\x1b[1m[Error Groups]\x1b[0m\n")
+            for i in 0..errs.len() {
+                out.push_str("  ")
+                push_safe_line(mut out, "${errs[i].service} [${errs[i].state}] x${std.text.show(errs[i].event_count)} ${errs[i].fingerprint}", 110)
+            }
+            if errs.is_empty() { out.push_str("  (no error groups)\n") }
+        }
+    }
+    out.push_str("--------------------------------------------------------------------------------\n")
+    out.push_str("views: --view overview|logs|spans|services|uptime|errors   --once   --refresh-ms MS\n")
+    out.to_str() catch {
+        std.Malformed { at } => fail crimson.core.Error.storage("TUI frame UTF-8 error at byte ${std.text.show(at)}")
+    }
+}
+
+/// Runs the pure-Blood live terminal dashboard (`crimson tui`).
+pub fn run_tui(
+    data_dir: str,
+    view: TuiView,
+    once: bool,
+    refresh_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { crimson.core.Error } {
+    let eff_refresh = std.num.clamp(refresh_ms, 250u64, 60_000u64)
+    loop {
+        let frame = crimson.server.with_readonly_db(data_dir) { mut db =>
+            try { render_tui_frame(mut db, view, !once)? }
+        }?
+        std.sys.Stdio.write_out(frame) catch {
+            e => fail crimson.core.Error.transport("TUI stdout write failed: ${std.text.show(e)}")
+        }
+        if once {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(eff_refresh.to_i64()))
+    }
+}
+
+test "parse_tui_view maps all dashboard panels cleanly" {
+    assert parse_tui_view("logs") == .Logs
+    assert parse_tui_view("traces") == .Spans
+    assert parse_tui_view("services") == .Services
+    assert parse_tui_view("uptime") == .Uptime
+    assert parse_tui_view("errors") == .Errors
+    assert parse_tui_view("unknown") == .Overview
+}
