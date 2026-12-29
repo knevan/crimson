@@ -100,7 +100,7 @@ pub fn handle_otlp_grpc_export(
     redact_config: RedactConfig,
     mut scratch: WorkerScratch,
 ) -> grpc.Status {
-    let _ = match route_otlp_grpc_method(method_path) {
+    let signal = match route_otlp_grpc_method(method_path) {
         .Some(sig) => sig
         .None => return grpc.Status.unimplemented("unknown OTLP gRPC method")
     }
@@ -113,15 +113,15 @@ pub fn handle_otlp_grpc_export(
     }
     defer conn.release_stream(payload.len())
 
-    let _ = validate_protobuf_wire(payload, conn.limits.max_message_bytes) catch {
+    scratch.decoded_body.clear()
+    let tmp = std.mem.take(mut scratch.decoded_body)
+    let b = std.bytes.Bytes.from_vec(move tmp)
+    b.push_bytes(payload)
+    scratch.decoded_body = b.into_vec()
+    let mut_slice = scratch.decoded_body.items.slice_mut(0, payload.len())
+    let _ = validate_and_redact_otlp_protobuf(signal, mut mut_slice, conn.limits.max_message_bytes, redact_config) catch {
         err => return error_to_grpc_status(err)
     }
-    scratch.decoded_body.clear()
-    for i in 0..payload.len() {
-        scratch.decoded_body.push(payload[i])
-    }
-    let mut_slice = scratch.decoded_body.items.slice_mut(0, payload.len())
-    let _ = redact_in_place(mut mut_slice, redact_config)
     grpc.Status.ok()
 }
 

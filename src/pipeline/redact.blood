@@ -90,25 +90,61 @@ priv fn overwrite_range(mut buf: [u8], start: u64, end: u64) -> u64 {
     changed
 }
 
-/// Computes a 32-bit trigger mask for `buf[at..at+32]` using `u8x32` SIMD.
-/// Only rare structural trigger bytes (`:`, `=`, `@`, `_`, `-`, `' '`, `I`, `J`,
-/// and optionally digits `0..9` when card redaction is enabled) set bits, so
-/// letters, braces, quotes, commas, and paths are skipped at 32 bytes/iteration.
-@inline(always)
-priv fn simd_trigger_mask(buf: [u8], at: u64, include_digits: bool) -> u32 {
-    let v = std.simd.u8x32.load_slice(buf, at)
-    let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 58u8, 58u8))
-        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 61u8, 61u8))
-        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 64u8, 64u8))
-        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 95u8, 95u8))
-        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 45u8, 45u8))
-        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 32u8, 32u8))
-        | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 73u8, 74u8))
-    if include_digits {
-        m | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 48u8, 57u8))
-    } else {
-        m
+/// Overwrites `buf[start..end]` with `*` in place (used for structured sensitive attribute values).
+pub fn overwrite_secret_range(mut buf: [u8], start: u64, end: u64) -> u64 {
+    overwrite_range(mut buf, start, end)
+}
+
+/// Zero-fills `buf[start..end]` in place (used for structured sensitive binary attribute values).
+pub fn zero_secret_range(mut buf: [u8], start: u64, end: u64) -> u64 {
+    let changed: u64 = 0
+    let hi = std.num.min(end, buf.len())
+    for i in start..hi {
+        if buf[i] != 0u8 {
+            buf[i] = 0u8
+            changed += 1
+        }
     }
+    changed
+}
+
+priv const SWIZZLE_LO_TBL: [u8; 32] = [
+    0x15, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+    0x10, 0x14, 0x06, 0x00, 0x00, 0x03, 0x00, 0x08,
+    0x15, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+    0x10, 0x14, 0x06, 0x00, 0x00, 0x03, 0x00, 0x08,
+]
+
+priv const SWIZZLE_HI_TBL_DIGITS: [u8; 32] = [
+    0x00, 0x00, 0x01, 0x12, 0x04, 0x08, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x12, 0x04, 0x08, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+priv const SWIZZLE_HI_TBL_NO_DIGITS: [u8; 32] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+/// Computes a 32-bit trigger mask for `buf[at..at+32]` using pre-loaded `u8x32.swizzle`
+/// nibble tables and a single `bitmask` extraction.
+@inline(always)
+priv fn simd_trigger_mask(
+    buf: [u8],
+    at: u64,
+    lo_tbl: simd<u8, 32>,
+    hi_tbl: simd<u8, 32>,
+    mask_0f: simd<u8, 32>,
+    shift_4: simd<u8, 32>,
+) -> u32 {
+    let v = std.simd.u8x32.load_slice(buf, at)
+    let lo_idx = v & mask_0f
+    let hi_idx = v >> shift_4
+    let hit = std.simd.u8x32.swizzle(lo_tbl, lo_idx) & std.simd.u8x32.swizzle(hi_tbl, hi_idx)
+    std.simd.boolx32.bitmask(std.simd.u8x32.in_range(hit, 1u8, 255u8))
 }
 
 /// Zero-allocation reverse Luhn check directly over `buf[start..end]` (skips `-` and ` `).
@@ -151,8 +187,8 @@ priv fn bytes_eq_ci_range(buf: [u8], start: u64, end: u64, lit: [u8]) -> bool {
 }
 
 @inline(always)
-priv fn word_before_exact(buf: [u8], at: u64, lit: [u8]) -> bool {
-    if at < lit.len() {
+priv fn word_before_exact_in(buf: [u8], range_start: u64, at: u64, lit: [u8]) -> bool {
+    if at < range_start + lit.len() {
         return false
     }
     let start = at - lit.len()
@@ -161,11 +197,37 @@ priv fn word_before_exact(buf: [u8], at: u64, lit: [u8]) -> bool {
             return false
         }
     }
-    start == 0 || !is_ascii_alnum(buf[start - 1])
+    start == range_start || !is_ascii_alnum(buf[start - 1])
+}
+
+@inline(always)
+priv fn bytes_starts_with_bounded(buf: [u8], at: u64, range_end: u64, needle: [u8]) -> bool {
+    if at > range_end || needle.len() > range_end - at {
+        return false
+    }
+    for k in 0..needle.len() {
+        if buf[at + k] != needle[k] {
+            return false
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn bytes_starts_with_ci_bounded(buf: [u8], at: u64, range_end: u64, needle: [u8]) -> bool {
+    if at > range_end || needle.len() > range_end - at {
+        return false
+    }
+    for k in 0..needle.len() {
+        if lower_fast(buf[at + k]) != lower_fast(needle[k]) {
+            return false
+        }
+    }
+    true
 }
 
 /// Checks if `buf[start..end]` matches a built-in or custom sensitive key name.
-priv fn is_sensitive_key_name(buf: [u8], start: u64, end: u64, custom_keys: [str]) -> bool {
+pub fn is_sensitive_key_name(buf: [u8], start: u64, end: u64, custom_keys: [str]) -> bool {
     let len = end - start
     if len >= 3 {
         let last = lower_fast(buf[end - 1])
@@ -209,23 +271,24 @@ priv fn is_sensitive_key_name(buf: [u8], start: u64, end: u64, custom_keys: [str
     false
 }
 
-/// Anchored at `:` or `=` at `sep`: looks backward for a sensitive key name and redacts its value.
+/// Anchored at `:` or `=` at `sep`: looks backward inside `range_start..range_end` for a sensitive key name and redacts its value.
 @overflow(wrap)
 priv fn try_redact_key_at_sep(
     mut buf: [u8],
+    range_start: u64,
+    range_end: u64,
     sep: u64,
     custom_keys: [str],
     mut stats: RedactStats,
 ) -> u64 {
-    let n = buf.len()
     let end = sep
-    while end > 0 && (buf[end - 1] == 32 || buf[end - 1] == 9) {
+    while end > range_start && (buf[end - 1] == 32 || buf[end - 1] == 9) {
         end -= 1
     }
-    if end > 0 && buf[end - 1] == 34 {
+    if end > range_start && buf[end - 1] == 34 {
         end -= 1
     }
-    if end == 0 {
+    if end <= range_start {
         return sep + 1
     }
     // O(1) fast reject before scanning backward when no custom keys are configured:
@@ -237,7 +300,7 @@ priv fn try_redact_key_at_sep(
         }
     }
     let start = end
-    let min_start = if end > 64 { end - 64 } else { 0 }
+    let min_start = if end > range_start + 64 { end - 64 } else { range_start }
     while start > min_start && is_key_char(buf[start - 1]) {
         start -= 1
     }
@@ -245,24 +308,24 @@ priv fn try_redact_key_at_sep(
         return sep + 1
     }
     let p = sep + 1
-    while p < n && (buf[p] == 32 || buf[p] == 9) {
+    while p < range_end && (buf[p] == 32 || buf[p] == 9) {
         p += 1
     }
-    let quoted = p < n && buf[p] == 34
+    let quoted = p < range_end && buf[p] == 34
     if quoted {
         p += 1
     }
     let v_start = p
     let skip_scheme_space = false
-    if bytes_starts_with_ci(buf, v_start, "bearer ") {
+    if bytes_starts_with_ci_bounded(buf, v_start, range_end, b"bearer ") {
         p = v_start + 7
         skip_scheme_space = true
-    } else if bytes_starts_with_ci(buf, v_start, "basic ") {
+    } else if bytes_starts_with_ci_bounded(buf, v_start, range_end, b"basic ") {
         p = v_start + 6
         skip_scheme_space = true
     }
     let v_end = p
-    while v_end < n {
+    while v_end < range_end {
         let b = buf[v_end]
         if quoted {
             if b == 34 {
@@ -294,15 +357,15 @@ priv fn try_redact_key_at_sep(
 }
 
 /// Anchored at `' '` at `sp`: checks for `Bearer <token>` or `Basic <token>` preceding `sp`.
-priv fn try_redact_scheme_at_space(mut buf: [u8], sp: u64, mut stats: RedactStats) -> u64 {
-    if sp < 5 {
+priv fn try_redact_scheme_at_space(mut buf: [u8], range_start: u64, range_end: u64, sp: u64, mut stats: RedactStats) -> u64 {
+    if sp < range_start + 5 {
         return sp + 1
     }
     let prev = lower_fast(buf[sp - 1])
-    let ok = if prev == 114 && sp >= 6 {
-        bytes_eq_ci_range(buf, sp - 6, sp, b"bearer") && (sp == 6 || !is_ascii_alnum(buf[sp - 7]))
+    let ok = if prev == 114 && sp >= range_start + 6 {
+        bytes_eq_ci_range(buf, sp - 6, sp, b"bearer") && (sp == range_start + 6 || !is_ascii_alnum(buf[sp - 7]))
     } else if prev == 99 {
-        bytes_eq_ci_range(buf, sp - 5, sp, b"basic") && (sp == 5 || !is_ascii_alnum(buf[sp - 6]))
+        bytes_eq_ci_range(buf, sp - 5, sp, b"basic") && (sp == range_start + 5 || !is_ascii_alnum(buf[sp - 6]))
     } else {
         false
     }
@@ -311,7 +374,7 @@ priv fn try_redact_scheme_at_space(mut buf: [u8], sp: u64, mut stats: RedactStat
     }
     let start = sp + 1
     let end = start
-    while end < buf.len() && is_token_char(buf[end]) {
+    while end < range_end && is_token_char(buf[end]) {
         end += 1
     }
     if end > start {
@@ -326,27 +389,29 @@ priv fn try_redact_scheme_at_space(mut buf: [u8], sp: u64, mut stats: RedactStat
 }
 
 /// Anchored at `_` at `at`: checks known underscore token prefixes (`ghp_`, `sk_live_`, `npm_`, etc.).
-priv fn try_redact_underscore_prefix(mut buf: [u8], at: u64, mut stats: RedactStats) -> u64 {
-    if at < 3 {
+priv fn try_redact_underscore_prefix(mut buf: [u8], range_start: u64, range_end: u64, at: u64, mut stats: RedactStats) -> u64 {
+    if at < range_start + 3 {
         return at + 1
     }
     let prev = buf[at - 1]
     let matched = if prev == 112 {
-        word_before_exact(buf, at, b"ghp")
+        word_before_exact_in(buf, range_start, at, b"ghp")
     } else if prev == 111 {
-        word_before_exact(buf, at, b"gho")
+        word_before_exact_in(buf, range_start, at, b"gho")
     } else if prev == 117 {
-        word_before_exact(buf, at, b"ghu")
+        word_before_exact_in(buf, range_start, at, b"ghu")
     } else if prev == 115 {
-        word_before_exact(buf, at, b"ghs")
+        word_before_exact_in(buf, range_start, at, b"ghs")
     } else if prev == 114 {
-        word_before_exact(buf, at, b"ghr")
+        word_before_exact_in(buf, range_start, at, b"ghr")
     } else if prev == 116 {
-        word_before_exact(buf, at, b"github_pat") || word_before_exact(buf, at, b"sk_test") || word_before_exact(buf, at, b"rk_test")
+        word_before_exact_in(buf, range_start, at, b"github_pat")
+            || word_before_exact_in(buf, range_start, at, b"sk_test")
+            || word_before_exact_in(buf, range_start, at, b"rk_test")
     } else if prev == 101 {
-        word_before_exact(buf, at, b"sk_live") || word_before_exact(buf, at, b"rk_live")
+        word_before_exact_in(buf, range_start, at, b"sk_live") || word_before_exact_in(buf, range_start, at, b"rk_live")
     } else if prev == 109 {
-        word_before_exact(buf, at, b"npm")
+        word_before_exact_in(buf, range_start, at, b"npm")
     } else {
         false
     }
@@ -355,7 +420,7 @@ priv fn try_redact_underscore_prefix(mut buf: [u8], at: u64, mut stats: RedactSt
     }
     let val_start = at + 1
     let end = val_start
-    while end < buf.len() && is_token_char(buf[end]) {
+    while end < range_end && is_token_char(buf[end]) {
         end += 1
     }
     if end - val_start >= 12 {
@@ -372,25 +437,26 @@ priv fn try_redact_underscore_prefix(mut buf: [u8], at: u64, mut stats: RedactSt
 /// Anchored at `-` at `at`: checks PEM private key blocks and dash-delimited token prefixes.
 priv fn try_redact_dash(
     mut buf: [u8],
+    range_start: u64,
+    range_end: u64,
     at: u64,
     redact_pem: bool,
     redact_tokens: bool,
     mut stats: RedactStats,
 ) -> u64 {
-    let n = buf.len()
-    if redact_pem && at + 11 <= n && buf[at + 1] == 45 && bytes_starts_with(buf, at, "-----BEGIN ") {
+    if redact_pem && at + 11 <= range_end && buf[at + 1] == 45 && bytes_starts_with_bounded(buf, at, range_end, b"-----BEGIN ") {
         let header_end = at + 11
         let found_priv = false
-        while header_end < n && !bytes_starts_with(buf, header_end, "-----") {
-            if bytes_starts_with(buf, header_end, "PRIVATE KEY") {
+        while header_end < range_end && !bytes_starts_with_bounded(buf, header_end, range_end, b"-----") {
+            if bytes_starts_with_bounded(buf, header_end, range_end, b"PRIVATE KEY") {
                 found_priv = true
             }
             header_end += 1
         }
-        if found_priv && header_end + 5 <= n {
+        if found_priv && header_end + 5 <= range_end {
             let content_start = header_end + 5
             let end = content_start
-            while end < n && !bytes_starts_with(buf, end, "-----END ") {
+            while end < range_end && !bytes_starts_with_bounded(buf, end, range_end, b"-----END ") {
                 end += 1
             }
             let c = overwrite_range(mut buf, content_start, end)
@@ -401,26 +467,26 @@ priv fn try_redact_dash(
             return if end > at { end } else { at + 1 }
         }
     }
-    if !redact_tokens || at < 2 {
+    if !redact_tokens || at < range_start + 2 {
         return at + 1
     }
     let prev = buf[at - 1]
     let val_start: u64 = 0
-    if prev == 107 && word_before_exact(buf, at, b"sk") {
-        if bytes_starts_with(buf, at + 1, "proj-") {
+    if prev == 107 && word_before_exact_in(buf, range_start, at, b"sk") {
+        if bytes_starts_with_bounded(buf, at + 1, range_end, b"proj-") {
             val_start = at + 6
-        } else if bytes_starts_with(buf, at + 1, "ant-") {
+        } else if bytes_starts_with_bounded(buf, at + 1, range_end, b"ant-") {
             val_start = at + 5
         } else {
             val_start = at + 1
         }
-    } else if prev == 116 && word_before_exact(buf, at, b"glpat") {
+    } else if prev == 116 && word_before_exact_in(buf, range_start, at, b"glpat") {
         val_start = at + 1
-    } else if (prev == 98 || prev == 112 || prev == 97 || prev == 115) && at >= 4 {
-        if word_before_exact(buf, at, b"xoxb")
-            || word_before_exact(buf, at, b"xoxp")
-            || word_before_exact(buf, at, b"xoxa")
-            || word_before_exact(buf, at, b"xoxs")
+    } else if (prev == 98 || prev == 112 || prev == 97 || prev == 115) && at >= range_start + 4 {
+        if word_before_exact_in(buf, range_start, at, b"xoxb")
+            || word_before_exact_in(buf, range_start, at, b"xoxp")
+            || word_before_exact_in(buf, range_start, at, b"xoxa")
+            || word_before_exact_in(buf, range_start, at, b"xoxs")
         {
             val_start = at + 1
         }
@@ -429,7 +495,7 @@ priv fn try_redact_dash(
         return at + 1
     }
     let end = val_start
-    while end < n && is_token_char(buf[end]) {
+    while end < range_end && is_token_char(buf[end]) {
         end += 1
     }
     if end - val_start >= 12 {
@@ -444,14 +510,14 @@ priv fn try_redact_dash(
 }
 
 /// Anchored at `@` at `at`: scans backward for `://user:pass@host` and redacts `pass`.
-priv fn try_redact_url_at(mut buf: [u8], at: u64, mut stats: RedactStats) -> u64 {
+priv fn try_redact_url_at(mut buf: [u8], range_start: u64, at: u64, mut stats: RedactStats) -> u64 {
     let i = at
     let colon = at
-    let min_i = if at > 256 { at - 256 } else { 0 }
+    let min_i = if at > range_start + 256 { at - 256 } else { range_start }
     while i > min_i {
         let c = buf[i - 1]
         if c == 47 {
-            if colon < at && i >= 3 && buf[i - 2] == 47 && buf[i - 3] == 58 {
+            if colon < at && i >= range_start + 3 && buf[i - 2] == 47 && buf[i - 3] == 58 {
                 let changed = overwrite_range(mut buf, colon, at)
                 if changed > 0 {
                     stats.bytes_redacted += changed
@@ -472,15 +538,14 @@ priv fn try_redact_url_at(mut buf: [u8], at: u64, mut stats: RedactStats) -> u64
 }
 
 /// Anchored at uppercase `I` (`73`): matches `AKIA`, `ASIA`, and `AIza` token prefixes.
-priv fn try_redact_upper_i(mut buf: [u8], at: u64, mut stats: RedactStats) -> u64 {
-    let n = buf.len()
+priv fn try_redact_upper_i(mut buf: [u8], range_start: u64, range_end: u64, at: u64, mut stats: RedactStats) -> u64 {
     let val_start: u64 = 0
-    if at >= 2 && at + 1 < n && buf[at + 1] == 65 && buf[at - 2] == 65 && (buf[at - 1] == 75 || buf[at - 1] == 83) {
-        if at == 2 || !is_ascii_alnum(buf[at - 3]) {
+    if at >= range_start + 2 && at + 1 < range_end && buf[at + 1] == 65 && buf[at - 2] == 65 && (buf[at - 1] == 75 || buf[at - 1] == 83) {
+        if at == range_start + 2 || !is_ascii_alnum(buf[at - 3]) {
             val_start = at + 2
         }
-    } else if at >= 1 && at + 2 < n && buf[at - 1] == 65 && buf[at + 1] == 122 && buf[at + 2] == 97 {
-        if at == 1 || !is_ascii_alnum(buf[at - 2]) {
+    } else if at >= range_start + 1 && at + 2 < range_end && buf[at - 1] == 65 && buf[at + 1] == 122 && buf[at + 2] == 97 {
+        if at == range_start + 1 || !is_ascii_alnum(buf[at - 2]) {
             val_start = at + 3
         }
     }
@@ -488,7 +553,7 @@ priv fn try_redact_upper_i(mut buf: [u8], at: u64, mut stats: RedactStats) -> u6
         return at + 1
     }
     let end = val_start
-    while end < n && is_token_char(buf[end]) {
+    while end < range_end && is_token_char(buf[end]) {
         end += 1
     }
     if end - val_start >= 12 {
@@ -503,14 +568,14 @@ priv fn try_redact_upper_i(mut buf: [u8], at: u64, mut stats: RedactStats) -> u6
 }
 
 /// Anchored at uppercase `J` (`74`): matches JWT (`eyJ<header>.<payload>.<sig>`).
-priv fn try_redact_jwt_at_j(mut buf: [u8], at: u64, mut stats: RedactStats) -> u64 {
-    if at < 2 || buf[at - 1] != 121 || buf[at - 2] != 101 {
+priv fn try_redact_jwt_at_j(mut buf: [u8], range_start: u64, range_end: u64, at: u64, mut stats: RedactStats) -> u64 {
+    if at < range_start + 2 || buf[at - 1] != 121 || buf[at - 2] != 101 {
         return at + 1
     }
     let start = at - 2
     let j = at + 1
     let dots: u32 = 0
-    while j < buf.len() && is_token_char(buf[j]) {
+    while j < range_end && is_token_char(buf[j]) {
         if buf[j] == 46 {
             dots += 1
         }
@@ -530,34 +595,33 @@ priv fn try_redact_jwt_at_j(mut buf: [u8], at: u64, mut stats: RedactStats) -> u
 /// Anchored at a digit `0..9` at `at`: validates potential payment card numbers and skips
 /// non-card digit/alphanumeric runs (such as hex traceIds and nanosecond timestamps) in one pass.
 @overflow(wrap)
-priv fn try_redact_card_at(mut buf: [u8], at: u64, mut stats: RedactStats) -> u64 {
-    let n = buf.len()
+priv fn try_redact_card_at(mut buf: [u8], range_start: u64, range_end: u64, at: u64, mut stats: RedactStats) -> u64 {
     let first = buf[at]
     // Glued to an identifier/hex prefix, or leading digit outside IIN ranges ('2'..'6'):
     // skip the whole contiguous alnum/digit run in one pass without running Luhn.
-    if (at > 0 && is_card_glued(buf[at - 1])) || first < 50 || first > 54 {
+    if (at > range_start && is_card_glued(buf[at - 1])) || first < 50 || first > 54 {
         let j = at + 1
-        while j < n && is_ascii_alnum(buf[j]) {
+        while j < range_end && is_ascii_alnum(buf[j]) {
             j += 1
         }
         return j
     }
     let j = at
     let digit_count: u64 = 0
-    while j < n && digit_count <= 20 {
+    while j < range_end && digit_count <= 20 {
         let c = buf[j]
         if is_digit(c) {
             digit_count += 1
             j += 1
-        } else if (c == 45 || c == 32) && j + 1 < n && is_digit(buf[j + 1]) {
+        } else if (c == 45 || c == 32) && j + 1 < range_end && is_digit(buf[j + 1]) {
             j += 1
         } else {
             break
         }
     }
     // If glued to trailing alphanumeric (e.g. hex traceId starting with digits), skip full alnum run.
-    if j < n && is_card_glued(buf[j]) {
-        while j < n && is_ascii_alnum(buf[j]) {
+    if j < range_end && is_card_glued(buf[j]) {
+        while j < range_end && is_ascii_alnum(buf[j]) {
             j += 1
         }
         return j
@@ -575,6 +639,8 @@ priv fn try_redact_card_at(mut buf: [u8], at: u64, mut stats: RedactStats) -> u6
 @inline(always)
 priv fn handle_trigger(
     mut buf: [u8],
+    range_start: u64,
+    range_end: u64,
     pos: u64,
     config: RedactConfig,
     custom_view: [str],
@@ -583,42 +649,42 @@ priv fn handle_trigger(
     let b = buf[pos]
     if b == 58 || b == 61 {
         if config.redact_keys {
-            return try_redact_key_at_sep(mut buf, pos, custom_view, mut stats)
+            return try_redact_key_at_sep(mut buf, range_start, range_end, pos, custom_view, mut stats)
         }
         pos + 1
     } else if b == 64 {
         if config.redact_urls {
-            return try_redact_url_at(mut buf, pos, mut stats)
+            return try_redact_url_at(mut buf, range_start, pos, mut stats)
         }
         pos + 1
     } else if b == 32 {
         if config.redact_tokens {
-            return try_redact_scheme_at_space(mut buf, pos, mut stats)
+            return try_redact_scheme_at_space(mut buf, range_start, range_end, pos, mut stats)
         }
         pos + 1
     } else if b == 95 {
         if config.redact_tokens {
-            return try_redact_underscore_prefix(mut buf, pos, mut stats)
+            return try_redact_underscore_prefix(mut buf, range_start, range_end, pos, mut stats)
         }
         pos + 1
     } else if b == 45 {
         if config.redact_pem || config.redact_tokens {
-            return try_redact_dash(mut buf, pos, config.redact_pem, config.redact_tokens, mut stats)
+            return try_redact_dash(mut buf, range_start, range_end, pos, config.redact_pem, config.redact_tokens, mut stats)
         }
         pos + 1
     } else if b == 73 {
         if config.redact_tokens {
-            return try_redact_upper_i(mut buf, pos, mut stats)
+            return try_redact_upper_i(mut buf, range_start, range_end, pos, mut stats)
         }
         pos + 1
     } else if b == 74 {
         if config.redact_jwt {
-            return try_redact_jwt_at_j(mut buf, pos, mut stats)
+            return try_redact_jwt_at_j(mut buf, range_start, range_end, pos, mut stats)
         }
         pos + 1
     } else if is_digit(b) {
         if config.redact_cards {
-            return try_redact_card_at(mut buf, pos, mut stats)
+            return try_redact_card_at(mut buf, range_start, range_end, pos, mut stats)
         }
         pos + 1
     } else {
@@ -678,18 +744,20 @@ priv fn is_allowlisted(buf: [u8], start: u64, end: u64, allowlist: [str]) -> boo
     false
 }
 
-priv fn redact_high_entropy(
+priv fn redact_high_entropy_range(
     mut buf: [u8],
+    range_start: u64,
+    range_end: u64,
     min_len: u64,
     min_entropy_x100: u64,
     allowlist: [str],
     mut stats: RedactStats,
 ) {
-    let i: u64 = 0
-    while i < buf.len() {
+    let i = range_start
+    while i < range_end {
         if is_token_char(buf[i]) {
             let j = i
-            while j < buf.len() && is_token_char(buf[j]) {
+            while j < range_end && is_token_char(buf[j]) {
                 j += 1
             }
             if j - i >= min_len && !is_allowlisted(buf, i, j, allowlist) {
@@ -709,55 +777,75 @@ priv fn redact_high_entropy(
     }
 }
 
-/// Performs single-pass, SIMD-accelerated, in-place, wire-preserving, idempotent
-/// secret redaction over `buf` with zero heap allocations for the default ruleset.
-/// Uses `u8x32` SIMD bitmasking over rare structural trigger bytes so normal
-/// payload text skips at 32 bytes per vector load without scalar inspection.
-pub fn redact_in_place(mut buf: [u8], config: RedactConfig) -> RedactStats {
+/// Performs single-pass, SIMD-accelerated, strictly range-bounded (`range_start..range_end`),
+/// in-place, wire-preserving, idempotent secret redaction with zero heap allocations for the
+/// default ruleset. Never reads or mutates bytes outside `range_start..range_end`.
+pub fn redact_in_place_range(
+    mut buf: [u8],
+    range_start: u64,
+    range_end: u64,
+    config: RedactConfig,
+) -> RedactStats {
     let stats = RedactStats { bytes_redacted: 0, findings: 0 }
+    let n = std.num.min(range_end, buf.len())
+    if range_start >= n {
+        return stats
+    }
     let custom_view = config.custom_keys.view_of()
     let include_digits = config.redact_cards
-    let n = buf.len()
-    let i: u64 = 0
+    let i = range_start
 
-    while i + 32 <= n {
-        let base = i
-        let m = simd_trigger_mask(buf, base, include_digits)
-        if m == 0u32 {
-            i = base + 32
-            continue
-        }
-        let jumped = false
-        while m != 0u32 {
-            let bit = std.u32.trailing_zeros(m).to_u64()
-            let pos = base + bit
-            let next_pos = handle_trigger(mut buf, pos, config, custom_view, mut stats)
-            if next_pos >= base + 32 {
-                i = next_pos
-                jumped = true
-                break
+    if n - i >= 32 {
+        let lo_tbl = std.simd.u8x32.from_array(SWIZZLE_LO_TBL)
+        let hi_tbl = std.simd.u8x32.from_array(if include_digits { SWIZZLE_HI_TBL_DIGITS } else { SWIZZLE_HI_TBL_NO_DIGITS })
+        let mask_0f = std.simd.u8x32.splat(0x0fu8)
+        let shift_4 = std.simd.u8x32.splat(4u8)
+
+        while i + 32 <= n {
+            let base = i
+            let m = simd_trigger_mask(buf, base, lo_tbl, hi_tbl, mask_0f, shift_4)
+            if m == 0u32 {
+                i = base + 32
+                continue
             }
-            let shift = (next_pos - base).to_u32()
-            m = m & (0xffff_ffffu32 << shift)
-        }
-        if !jumped {
-            i = base + 32
+            let jumped = false
+            while m != 0u32 {
+                let bit = std.u32.trailing_zeros(m).to_u64()
+                let pos = base + bit
+                let next_pos = handle_trigger(mut buf, range_start, n, pos, config, custom_view, mut stats)
+                if next_pos >= base + 32 {
+                    i = next_pos
+                    jumped = true
+                    break
+                }
+                let shift = (next_pos - base).to_u32()
+                m = m & (0xffff_ffffu32 << shift)
+            }
+            if !jumped {
+                i = base + 32
+            }
         }
     }
 
     while i < n {
         let b = buf[i]
         if b == 58 || b == 61 || b == 64 || b == 95 || b == 45 || b == 32 || b == 73 || b == 74 || (include_digits && is_digit(b)) {
-            i = handle_trigger(mut buf, i, config, custom_view, mut stats)
+            i = handle_trigger(mut buf, range_start, n, i, config, custom_view, mut stats)
         } else {
             i += 1
         }
     }
 
     if config.enable_entropy {
-        redact_high_entropy(mut buf, config.min_entropy_len, config.min_entropy_x100, config.allowlist.view_of(), mut stats)
+        redact_high_entropy_range(mut buf, range_start, n, config.min_entropy_len, config.min_entropy_x100, config.allowlist.view_of(), mut stats)
     }
     stats
+}
+
+/// Performs single-pass, SIMD-accelerated, in-place, wire-preserving, idempotent
+/// secret redaction over `buf` with zero heap allocations for the default ruleset.
+pub fn redact_in_place(mut buf: [u8], config: RedactConfig) -> RedactStats {
+    redact_in_place_range(mut buf, 0, buf.len(), config)
 }
 
 @budget(max_heap_allocs: 0)

@@ -8,8 +8,8 @@ Workflow: [../.github/workflows/benchmark.yml](../.github/workflows/benchmark.ym
 
 | Target | Binary Size | Spans/s (OTLP/HTTP, 512/req) | CPU/span | Idle RSS / WS | Peak RSS / WS | Disk/span | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Windows x86-64** (`x86_64-pc-windows-msvc`, 1 shard) | **15.76 MiB** (`16,528,384` B) | **1,065,518** (JSON) / **1,587,320** (Protobuf) | *Pending CI* | **12.34 MiB** | **32.76 MiB** | **7.67 B** (JSON) / **9.76 B** (Proto) | Local 1M-span steady-state run |
-| **Windows x86-64** (`x86_64-pc-windows-msvc`, 8 shards) | **15.76 MiB** (`16,528,384` B) | **3,423,716** (JSON) / **5,537,991** (Protobuf) | *Pending CI* | **13.55–13.57 MiB** | **42.84–46.71 MiB** | **7.67 B** (JSON) / **9.77 B** (Proto) | Local 1M-span steady-state run |
+| **Windows x86-64** (`x86_64-pc-windows-msvc`, 1 shard) | **15.79 MiB** (`16,557,056` B) | **1,021,541** (JSON) / **1,541,234** (Protobuf) | *Pending CI* | **12.34 MiB** | **32.76 MiB** | **7.67 B** (JSON) / **9.76 B** (Proto) | Local 1M-span steady-state run |
+| **Windows x86-64** (`x86_64-pc-windows-msvc`, 8 shards) | **15.79 MiB** (`16,557,056` B) | **3,519,667** (JSON) / **4,863,698** (Protobuf) | *Pending CI* | **13.55–13.57 MiB** | **42.84–46.71 MiB** | **7.67 B** (JSON) / **9.77 B** (Proto) | Local 1M-span steady-state run |
 | **Linux x86-64 glibc** (`x86_64-unknown-linux-gnu`) | *Pending CI* | *Pending CI* | *Pending CI* | *Pending CI* | *Pending CI* | *Pending CI* | Via GitHub Actions |
 | **Linux ARM64** (`aarch64-unknown-linux-gnu`) | *Pending CI* | *Pending CI* | *Pending CI* | *Pending CI* | *Pending CI* | *Pending CI* | Via GitHub Actions |
 | **Linux x86-64 musl** (`x86_64-unknown-linux-musl`) | **17.37 MiB** (`18,218,568` B) | **46,711 spans/s** (`0.548 s` / `25,600` spans, 128/req) | **21.48 µs** | **15.35 MiB** | **16.30 MiB** | **11.26 B/span** (`288,190` B) | Pre-optimization local run (CI queued) |
@@ -21,12 +21,12 @@ Notes on pre-optimization Linux x86-64 musl run:
 
 ## Single-Core to Multi-Core Scalability (`--shards 1..8`)
 
-Measured locally on Windows 11 x86-64 (12-thread CPU, `blood 0.0.26`, `--release --opt 3`) with `8` independent client processes (pre-warmed keep-alive raw TCP sockets, `TCP_NODELAY`, `250` requests/client × `512` spans/req = **`1,024,000` spans** per run), full SIMD secret redaction, adaptive Zstd compression, and embedded TursoDB MVCC persistence (`2,004 / 2,004` batches persisted including warmup, `0` dropped, `0` flush errors).
+Measured locally on Windows 11 x86-64 (12-thread CPU, `blood 0.0.26`, `--release --opt 3`) with `8` independent client processes (pre-warmed keep-alive raw TCP sockets, `TCP_NODELAY`, `250` requests/client × `512` spans/req = **`1,024,000` spans** per run), full `u8x32.swizzle` SIMD + wire-safe schema-aware Protobuf `KeyValue`/string redaction, adaptive Zstd compression, and embedded TursoDB MVCC persistence (`2,004 / 2,004` batches persisted including warmup, `0` dropped, `0` flush errors).
 
 | Format | `--shards 1` | `--shards 2` | `--shards 4` | `--shards 8` | Scaling (1 → 8) | Disk/span |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **OTLP/HTTP JSON** (`application/json`) | **1,065,518 spans/s** (`2,081 req/s`) | **1,855,294 spans/s** (`1.74×`) | **3,232,638 spans/s** (`3.03×`) | **3,423,716 spans/s** (`6,687 req/s`) | **3.21×** | **7.67 B/span** |
-| **OTLP/HTTP Protobuf** (`application/x-protobuf`) | **1,587,320 spans/s** (`3,100 req/s`) | **2,860,676 spans/s** (`1.80×`) | **4,179,426 spans/s** (`2.63×`) | **5,537,991 spans/s** (`10,816 req/s`) | **3.49×** | **9.77 B/span** |
+| **OTLP/HTTP JSON** (`application/json`) | **1,021,541 spans/s** (`1,995 req/s`) | **2,186,470 spans/s** (`2.14×`) | **2,740,228 spans/s** (`2.68×`) | **3,519,667 spans/s** (`6,874 req/s`) | **3.45×** | **7.67 B/span** |
+| **OTLP/HTTP Protobuf** (`application/x-protobuf`) | **1,541,234 spans/s** (`3,010 req/s`) | **2,852,285 spans/s** (`1.85×`) | **4,436,423 spans/s** (`2.88×`) | **4,863,698 spans/s** (`9,499 req/s`) | **3.16×** | **9.77 B/span** |
 
 Architecture notes:
 - `--shards 0` (default) auto-detects `std.tasks.Tasks.width()` (clamped `1..=16`).
@@ -56,8 +56,8 @@ Measured locally on Windows x86-64 (`blood 0.0.26`, `-O3`). Source: [src/pipelin
 | --- | --- | --- | --- | --- |
 | `crimson.benches.bench_trace_bloom_lookup` | **17.07 ns/iter** | 20.29 ns/iter | 3.7 MiB | 128-bit `TraceId` lookup in `TraceBloom` (256 cap, 1% FPR) |
 | `crimson.benches.bench_queue_roundtrip` | **31.18 ns/iter** | 37.93 ns/iter | 3.7 MiB | `BoundedQueue` enqueue + drain batch + ack in-flight |
-| `crimson.benches.bench_redact_in_place` | **273.5 ns/iter** | 340.2 ns/iter | 3.8 MiB | Backward-anchored `u8x32` SIMD zero-alloc secret redaction over an 80-byte secret-dense line (down from `5,561.8 ns/iter`, **20.3× faster**) |
-| `crimson.benches.bench_redact_otlp_json_16k` | **21,927 ns/iter** | 27,306 ns/iter | 3.8 MiB | Full-ruleset `u8x32` SIMD zero-alloc redaction over ~17.5 KiB OTLP JSON (`96` spans, ~800 MB/s single-core) |
+| `crimson.benches.bench_redact_in_place` | **287.3 ns/iter** | 315.7 ns/iter | 3.7 MiB | Hoisted `u8x32.swizzle` SIMD zero-alloc secret redaction over an 80-byte secret-dense line (down from `5,561.8 ns/iter`, **19.4× faster**) |
+| `crimson.benches.bench_redact_otlp_json_16k` | **21,214 ns/iter** | 26,032 ns/iter | 3.8 MiB | Full-ruleset hoisted `u8x32.swizzle` SIMD zero-alloc redaction over ~17.5 KiB OTLP JSON (`96` spans, ~830 MB/s single-core) |
 | `crimson.benches.bench_zstd_adaptive` | **787.5 ns/iter** | 887.9 ns/iter | 3.9 MiB | Adaptive Zstd compression on a 1 KiB repetitive payload (`CodecScratch` reused) |
 | `crimson.benches.bench_zstd_otlp_16k` | **9,219.5 ns/iter** | 10,989 ns/iter | 4.1 MiB | Adaptive Zstd compression on ~17.5 KiB OTLP JSON (~1.9 GB/s single-core) |
 | `crimson.benches.bench_deflate_fast_adaptive` | **3,866.7 ns/iter** | 5,008.6 ns/iter | 3.8 MiB | Adaptive DEFLATE level 1 on a 1 KiB repetitive payload (measured 4.9× slower than Zstd in Blood `0.0.26`) |

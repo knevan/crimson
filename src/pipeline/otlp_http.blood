@@ -135,6 +135,391 @@ pub fn decode_body_bounded(
     }
 }
 
+@derive(Copy, Eq)
+priv enum PbMsg {
+    TraceReq
+    ResourceSpans
+    ScopeSpans
+    Span
+    SpanEvent
+    SpanLink
+    Status
+    LogsReq
+    ResourceLogs
+    ScopeLogs
+    LogRecord
+    MetricsReq
+    ResourceMetrics
+    ScopeMetrics
+    Metric
+    DataPoints
+    NumberDp
+    HistDp
+    ExpHistDp
+    SummaryDp
+    Exemplar
+    Resource
+    Scope
+    KeyValue
+    AnyValue
+    ArrayValue
+    KvList
+}
+
+@derive(Copy, Eq)
+priv enum PbFieldAction {
+    Skip
+    Text
+    SubMsg { child: PbMsg }
+}
+
+@inline(always)
+priv fn pb_read_varint(buf: [u8], mut at: u64, end: u64) -> Option<u64> {
+    if at < end && buf[at] < 0x80u8 {
+        let v = buf[at].to_u64()
+        at += 1
+        return .Some(v)
+    }
+    let value: u64 = 0
+    for i in 0u32..10 {
+        if at >= end {
+            return .None
+        }
+        let b = buf[at]
+        at += 1
+        if i == 9 && b > 1u8 {
+            return .None
+        }
+        value = value | ((b & 0x7fu8).to_u64() << (7 * i))
+        if b < 0x80u8 {
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn pb_next_field(buf: [u8], mut at: u64, end: u64) -> Option<(u32, u32, u64, u64)> {
+    let .Some(tag) = pb_read_varint(buf, mut at, end) else { return .None }
+    if tag > 0xffff_ffffu64 || tag < 8u64 {
+        return .None
+    }
+    let field_no = (tag >> 3).to_u32()
+    let wire = (tag & 7u64).to_u32()
+    if wire == 0 {
+        let v0 = at
+        let .Some(_) = pb_read_varint(buf, mut at, end) else { return .None }
+        .Some((field_no, wire, v0, at))
+    } else if wire == 1 {
+        if end - at < 8 { return .None }
+        let v0 = at
+        at += 8
+        .Some((field_no, wire, v0, at))
+    } else if wire == 2 {
+        let .Some(len) = pb_read_varint(buf, mut at, end) else { return .None }
+        if len > end - at { return .None }
+        let v0 = at
+        let v1 = at + len
+        at = v1
+        .Some((field_no, wire, v0, v1))
+    } else if wire == 5 {
+        if end - at < 4 { return .None }
+        let v0 = at
+        at += 4
+        .Some((field_no, wire, v0, at))
+    } else {
+        .None
+    }
+}
+
+priv fn pb_field_action(msg: PbMsg, field_no: u32) -> PbFieldAction {
+    match msg {
+        .TraceReq => if field_no == 1 { .SubMsg { child: .ResourceSpans } } else { .Skip }
+        .ResourceSpans => match field_no {
+            1 => .SubMsg { child: .Resource }
+            2 => .SubMsg { child: .ScopeSpans }
+            3 => .Text
+            _ => .Skip
+        }
+        .ScopeSpans => match field_no {
+            1 => .SubMsg { child: .Scope }
+            2 => .SubMsg { child: .Span }
+            3 => .Text
+            _ => .Skip
+        }
+        .Span => match field_no {
+            3 | 5 => .Text
+            9 => .SubMsg { child: .KeyValue }
+            11 => .SubMsg { child: .SpanEvent }
+            13 => .SubMsg { child: .SpanLink }
+            15 => .SubMsg { child: .Status }
+            _ => .Skip
+        }
+        .SpanEvent => match field_no {
+            2 => .Text
+            3 => .SubMsg { child: .KeyValue }
+            _ => .Skip
+        }
+        .SpanLink => match field_no {
+            3 => .Text
+            4 => .SubMsg { child: .KeyValue }
+            _ => .Skip
+        }
+        .Status => if field_no == 2 { .Text } else { .Skip }
+        .LogsReq => if field_no == 1 { .SubMsg { child: .ResourceLogs } } else { .Skip }
+        .ResourceLogs => match field_no {
+            1 => .SubMsg { child: .Resource }
+            2 => .SubMsg { child: .ScopeLogs }
+            3 => .Text
+            _ => .Skip
+        }
+        .ScopeLogs => match field_no {
+            1 => .SubMsg { child: .Scope }
+            2 => .SubMsg { child: .LogRecord }
+            3 => .Text
+            _ => .Skip
+        }
+        .LogRecord => match field_no {
+            4 => .Text
+            5 => .SubMsg { child: .AnyValue }
+            6 => .SubMsg { child: .KeyValue }
+            _ => .Skip
+        }
+        .MetricsReq => if field_no == 1 { .SubMsg { child: .ResourceMetrics } } else { .Skip }
+        .ResourceMetrics => match field_no {
+            1 => .SubMsg { child: .Resource }
+            2 => .SubMsg { child: .ScopeMetrics }
+            3 => .Text
+            _ => .Skip
+        }
+        .ScopeMetrics => match field_no {
+            1 => .SubMsg { child: .Scope }
+            2 => .SubMsg { child: .Metric }
+            3 => .Text
+            _ => .Skip
+        }
+        .Metric => match field_no {
+            1 | 2 | 3 => .Text
+            5 | 7 => .SubMsg { child: .DataPoints }
+            9 => .SubMsg { child: .HistDp }
+            10 => .SubMsg { child: .ExpHistDp }
+            11 => .SubMsg { child: .SummaryDp }
+            12 => .SubMsg { child: .KeyValue }
+            _ => .Skip
+        }
+        .DataPoints => if field_no == 1 { .SubMsg { child: .NumberDp } } else { .Skip }
+        .NumberDp => match field_no {
+            7 => .SubMsg { child: .KeyValue }
+            5 => .SubMsg { child: .Exemplar }
+            _ => .Skip
+        }
+        .HistDp => match field_no {
+            1 => .SubMsg { child: .HistDp }
+            8 => .SubMsg { child: .Exemplar }
+            9 => .SubMsg { child: .KeyValue }
+            _ => .Skip
+        }
+        .ExpHistDp => match field_no {
+            1 => .SubMsg { child: .ExpHistDp }
+            11 => .SubMsg { child: .Exemplar }
+            _ => .Skip
+        }
+        .SummaryDp => match field_no {
+            1 => .SubMsg { child: .SummaryDp }
+            7 => .SubMsg { child: .KeyValue }
+            _ => .Skip
+        }
+        .Exemplar => if field_no == 7 { .SubMsg { child: .KeyValue } } else { .Skip }
+        .Resource => if field_no == 1 { .SubMsg { child: .KeyValue } } else { .Skip }
+        .Scope => match field_no {
+            1 | 2 => .Text
+            3 => .SubMsg { child: .KeyValue }
+            _ => .Skip
+        }
+        .ArrayValue => if field_no == 1 { .SubMsg { child: .AnyValue } } else { .Skip }
+        .KvList => if field_no == 1 { .SubMsg { child: .KeyValue } } else { .Skip }
+        .KeyValue | .AnyValue => .Skip
+    }
+}
+
+priv fn pb_redact_any_value(
+    mut buf: [u8],
+    start: u64,
+    end: u64,
+    depth: u32,
+    force_secret: bool,
+    config: RedactConfig,
+) -> bool {
+    if depth == 0 {
+        return true
+    }
+    let at = start
+    while at < end {
+        let .Some((field_no, wire, v0, v1)) = pb_next_field(buf, mut at, end) else {
+            return false
+        }
+        if wire != 2 {
+            continue
+        }
+        if field_no == 1 {
+            if force_secret {
+                let _ = overwrite_secret_range(mut buf, v0, v1)
+            } else {
+                let _ = redact_in_place_range(mut buf, v0, v1, config)
+            }
+        } else if field_no == 5 {
+            let _ = pb_redact_msg(.ArrayValue, mut buf, v0, v1, depth - 1, force_secret, config)
+        } else if field_no == 6 {
+            let _ = pb_redact_msg(.KvList, mut buf, v0, v1, depth - 1, force_secret, config)
+        } else if field_no == 7 && force_secret {
+            let _ = zero_secret_range(mut buf, v0, v1)
+        }
+    }
+    true
+}
+
+priv fn pb_redact_key_value(
+    mut buf: [u8],
+    start: u64,
+    end: u64,
+    depth: u32,
+    force_secret: bool,
+    config: RedactConfig,
+) -> bool {
+    if depth == 0 {
+        return true
+    }
+    let custom_view = config.custom_keys.view_of()
+    let secret = force_secret
+    let saw_early_value = false
+    let at = start
+    while at < end {
+        let .Some((field_no, wire, v0, v1)) = pb_next_field(buf, mut at, end) else {
+            return false
+        }
+        if wire != 2 {
+            continue
+        }
+        if field_no == 1 {
+            if !secret && config.redact_keys && v1 > v0 && is_sensitive_key_name(buf, v0, v1, custom_view) {
+                secret = true
+            }
+        } else if field_no == 2 {
+            if !secret {
+                saw_early_value = true
+            }
+            let _ = pb_redact_any_value(mut buf, v0, v1, depth - 1, secret, config)
+        }
+    }
+    if secret && saw_early_value {
+        let at2 = start
+        while at2 < end {
+            let .Some((field_no, wire, v0, v1)) = pb_next_field(buf, mut at2, end) else {
+                break
+            }
+            if wire == 2 && field_no == 2 {
+                let _ = pb_redact_any_value(mut buf, v0, v1, depth - 1, true, config)
+            }
+        }
+    }
+    true
+}
+
+priv fn pb_redact_msg(
+    msg: PbMsg,
+    mut buf: [u8],
+    start: u64,
+    end: u64,
+    depth: u32,
+    force_secret: bool,
+    config: RedactConfig,
+) -> bool {
+    if depth == 0 {
+        return true
+    }
+    if msg == .KeyValue {
+        return pb_redact_key_value(mut buf, start, end, depth, force_secret, config)
+    }
+    if msg == .AnyValue {
+        return pb_redact_any_value(mut buf, start, end, depth, force_secret, config)
+    }
+    let at = start
+    while at < end {
+        let .Some((field_no, wire, v0, v1)) = pb_next_field(buf, mut at, end) else {
+            return false
+        }
+        if wire != 2 || v1 <= v0 {
+            continue
+        }
+        match pb_field_action(msg, field_no) {
+            .Skip => {}
+            .Text => {
+                if force_secret {
+                    let _ = overwrite_secret_range(mut buf, v0, v1)
+                } else {
+                    let _ = redact_in_place_range(mut buf, v0, v1, config)
+                }
+            }
+            .SubMsg { child } => {
+                let ok = pb_redact_msg(child, mut buf, v0, v1, depth - 1, force_secret, config)
+                // If a synthetic/non-OTLP length-delimited field fails sub-message parsing,
+                // redact only when valid UTF-8 text (never corrupt binary wire framing).
+                if !ok && (try std.bytes.validate_utf8(buf[v0..v1])).is_ok() {
+                    let _ = redact_in_place_range(mut buf, v0, v1, config)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Single-pass, wire-safe OTLP Protobuf validator & schema-aware string/KeyValue redactor.
+/// Validates top-level wire framing strictly (`<= max_message_bytes`, valid tags/varints/lengths),
+/// skips binary fields (`trace_id`, `span_id`, timestamps, numbers) without touching them, and
+/// redacts both structured sensitive `KeyValue` attributes and inline text secrets in place.
+pub fn validate_and_redact_otlp_protobuf(
+    signal: crimson.core.SignalKind,
+    mut buf: [u8],
+    max_message_bytes: u64,
+    config: RedactConfig,
+) -> u64 fails { crimson.core.Error } {
+    let n = buf.len()
+    if n > max_message_bytes {
+        fail crimson.core.Error.capacity_exceeded("protobuf message exceeds max_message_bytes")
+    }
+    let root: PbMsg = match signal {
+        .Traces => .TraceReq
+        .Logs => .LogsReq
+        .Metrics => .MetricsReq
+    }
+    let at: u64 = 0
+    let field_count: u64 = 0
+    while at < n {
+        let .Some((field_no, wire, v0, v1)) = pb_next_field(buf, mut at, n) else {
+            fail crimson.core.Error.invalid_input("malformed protobuf message")
+        }
+        field_count += 1
+        if field_count > 1_000_000 {
+            fail crimson.core.Error.invalid_input("protobuf message exceeds max field count")
+        }
+        if wire == 2 && v1 > v0 {
+            match pb_field_action(root, field_no) {
+                .SubMsg { child } => {
+                    let ok = pb_redact_msg(child, mut buf, v0, v1, 63, false, config)
+                    if !ok && (try std.bytes.validate_utf8(buf[v0..v1])).is_ok() {
+                        let _ = redact_in_place_range(mut buf, v0, v1, config)
+                    }
+                }
+                .Text => {
+                    let _ = redact_in_place_range(mut buf, v0, v1, config)
+                }
+                .Skip => {}
+            }
+        }
+    }
+    field_count
+}
+
 /// Zero-copy Protobuf wire validator skipping unknown fields while enforcing depth & size limits.
 pub fn validate_protobuf_wire(payload: [u8], max_message_bytes: u64) -> u64 fails { crimson.core.Error } {
     let opts = proto.Options {
@@ -210,9 +595,12 @@ pub fn handle_otlp_http(
     }
 
     let fields: u64 = match format {
-        .Protobuf => validate_protobuf_wire(scratch.decoded_body[0..decoded_len], limits.max_decompressed_bytes) catch {
-            crimson.core.Error { .. } => {
-                return OtlpHttpReply { status: 400, signal: .Some(signal), format: .Some(format), decoded_bytes: decoded_len, top_level_fields: 0 }
+        .Protobuf => {
+            let mut_slice = scratch.decoded_body.items.slice_mut(0, decoded_len)
+            validate_and_redact_otlp_protobuf(signal, mut mut_slice, limits.max_decompressed_bytes, redact_config) catch {
+                crimson.core.Error { .. } => {
+                    return OtlpHttpReply { status: 400, signal: .Some(signal), format: .Some(format), decoded_bytes: decoded_len, top_level_fields: 0 }
+                }
             }
         }
         .Json => {
@@ -221,13 +609,13 @@ pub fn handle_otlp_http(
                     return OtlpHttpReply { status: 400, signal: .Some(signal), format: .Some(format), decoded_bytes: decoded_len, top_level_fields: 0 }
                 }
             }
+            // Scrub secrets in place BEFORE data ever enters the queue or hits Turso storage.
+            let mut_slice = scratch.decoded_body.items.slice_mut(0, decoded_len)
+            let _ = redact_in_place(mut mut_slice, redact_config)
             1
         }
     }
 
-    // Scrub secrets in place BEFORE data ever enters the queue or hits Turso storage.
-    let mut_slice = scratch.decoded_body.items.slice_mut(0, decoded_len)
-    let _ = redact_in_place(mut mut_slice, redact_config)
     OtlpHttpReply {
         status: 200
         signal: .Some(signal)
@@ -273,4 +661,65 @@ test "handle_otlp_http accepts valid gzip/zstd protobuf and rejects malformed or
     let bad_pb: Vec<u8> = [0x0au8, 0x05, 97]
     let r_bad = handle_otlp_http("/v1/traces", "application/x-protobuf", .None, bad_pb.view_of(), limits, RedactConfig.default(), mut scratch)
     assert r_bad.status == 400
+}
+
+priv fn pb_test_len_field(mut out: Vec<u8>, field_no: u8, data: [u8]) {
+    out.push((field_no << 3) | 2u8)
+    out.push(data.len().to_u8())
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pb_validate_redact(
+    signal: crimson.core.SignalKind,
+    mut buf: [u8],
+    cfg: RedactConfig,
+) -> u64 fails { crimson.core.Error } {
+    validate_and_redact_otlp_protobuf(signal, mut buf, 1024 * 1024, cfg)?
+}
+
+test "validate_and_redact_otlp_protobuf scrubs KeyValue secrets and text without corrupting binary traceId" {
+    // KeyValue { key: "password", value: AnyValue { string_value: "hunter2" } }
+    let any_val = Vec.new<u8>()
+    pb_test_len_field(mut any_val, 1, b"hunter2")
+    let kv1 = Vec.new<u8>()
+    pb_test_len_field(mut kv1, 1, b"password")
+    pb_test_len_field(mut kv1, 2, any_val.view_of())
+
+    // Out-of-order KeyValue { value: AnyValue { string_value: "s3cr3t9" }, key: "api_key" }
+    let any_val2 = Vec.new<u8>()
+    pb_test_len_field(mut any_val2, 1, b"s3cr3t9")
+    let kv2 = Vec.new<u8>()
+    pb_test_len_field(mut kv2, 2, any_val2.view_of())
+    pb_test_len_field(mut kv2, 1, b"api_key")
+
+    // Span with binary trace_id crafted as ASCII Luhn card digits (MUST stay untouched!)
+    // plus inline Bearer secret in Span.name (MUST be redacted!) and both KeyValue attributes.
+    let span = Vec.new<u8>()
+    pb_test_len_field(mut span, 1, b"4111111111111111")
+    pb_test_len_field(mut span, 2, b"01234567")
+    pb_test_len_field(mut span, 5, b"GET /pay Bearer tok_secret_99")
+    pb_test_len_field(mut span, 9, kv1.view_of())
+    pb_test_len_field(mut span, 9, kv2.view_of())
+
+    let scope_spans = Vec.new<u8>()
+    pb_test_len_field(mut scope_spans, 2, span.view_of())
+    let res_spans = Vec.new<u8>()
+    pb_test_len_field(mut res_spans, 2, scope_spans.view_of())
+    let req = Vec.new<u8>()
+    pb_test_len_field(mut req, 1, res_spans.view_of())
+
+    let cfg = RedactConfig.default()
+    let s = req.items.slice_mut(0, req.len())
+    let fields = zero_alloc_pb_validate_redact(.Traces, mut s, cfg)?
+    assert fields == 1
+
+    let txt = std.text.from_utf8_lossy(req.view_of())
+    assert !txt.contains("hunter2")
+    assert !txt.contains("s3cr3t9")
+    assert !txt.contains("tok_secret_99")
+    // Binary trace_id bytes must remain intact (wire-safe, never mangled by text/card redaction).
+    assert txt.contains("4111111111111111")
 }

@@ -7,6 +7,8 @@ pub const DEFAULT_FLUSH_QUEUE_CAP: u64 = 2048
 priv const SHARD_READ_BYTES: u64 = 16_384
 priv const SHARD_READS_PER_TURN: u64 = 16
 priv const SHARD_INBOX_CAP: u64 = 256
+priv const SHARD_BUF_POOL_MAX: u64 = 16
+priv const SHARD_BUF_KEEP_BYTES: u64 = 65_536
 priv const ACCEPTOR_LISTENER_TOKEN: u64 = 1
 priv const SHARD_TOKEN_BASE: u64 = 2
 
@@ -658,11 +660,21 @@ priv fn release_inbox_spec(move spec: InboxShardSpec) needs { std.sys.Net, std.s
     handler.release()
 }
 
+priv fn recycle_shard_buf(mut pool: Vec<std.bytes.Bytes>, mut buf: std.bytes.Bytes) {
+    let taken = std.mem.replace<std.bytes.Bytes>(mut buf, std.bytes.Bytes.new())
+    if taken.cap() > 0 && taken.cap() <= SHARD_BUF_KEEP_BYTES && pool.len() < SHARD_BUF_POOL_MAX {
+        taken.clear()
+        pool.push(move taken)
+    }
+}
+
 priv fn close_inbox_slot(
     mut poll: std.sys.Poller,
     mut slots: Vec<InboxSlot>,
     mut timers: http.TimerWheel,
     mut closed: Vec<u64>,
+    mut rx_pool: Vec<std.bytes.Bytes>,
+    mut tx_pool: Vec<std.bytes.Bytes>,
     mut open: u64,
     slot_idx: u64,
     cfg: http.Config,
@@ -670,6 +682,8 @@ priv fn close_inbox_slot(
     let .Some(raw_fd) = slots[slot_idx].fd else { return }
     std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
     shard_close_fd(raw_fd)
+    recycle_shard_buf(mut rx_pool, mut slots[slot_idx].conn.rx)
+    recycle_shard_buf(mut tx_pool, mut slots[slot_idx].conn.tx)
     slots[slot_idx] = InboxSlot {
         fd: .None
         conn: http.Conn.open(cfg, 0)
@@ -688,6 +702,8 @@ priv fn settle_inbox_slot(
     mut slots: Vec<InboxSlot>,
     mut timers: http.TimerWheel,
     mut closed: Vec<u64>,
+    mut rx_pool: Vec<std.bytes.Bytes>,
+    mut tx_pool: Vec<std.bytes.Bytes>,
     mut open: u64,
     slot_idx: u64,
     cfg: http.Config,
@@ -695,7 +711,7 @@ priv fn settle_inbox_slot(
     let .Some(raw_fd) = slots[slot_idx].fd else { return }
     let phase = slots[slot_idx].conn.phase()
     if phase is .Closed {
-        close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+        close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
         return
     }
     if phase is .Closing { .. } && !slots[slot_idx].shut {
@@ -718,7 +734,7 @@ priv fn settle_inbox_slot(
             std.sys.IoError { .. } => false
         }
         if !ok {
-            close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+            close_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
             return
         }
         slots[slot_idx].watched = want
@@ -788,6 +804,8 @@ priv fn run_inbox_shard_loop(
     let slots: Vec<InboxSlot> = Vec.with_capacity<InboxSlot>(32)
     let free: Vec<u64> = Vec.new<u64>()
     let closed: Vec<u64> = Vec.new<u64>()
+    let rx_pool: Vec<std.bytes.Bytes> = Vec.with_capacity<std.bytes.Bytes>(SHARD_BUF_POOL_MAX)
+    let tx_pool: Vec<std.bytes.Bytes> = Vec.with_capacity<std.bytes.Bytes>(SHARD_BUF_POOL_MAX)
     let timers = http.TimerWheel.new()
     let date = http.DateCache.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64)
@@ -842,9 +860,16 @@ priv fn run_inbox_shard_loop(
                         continue
                     }
                     let slot_idx = free.pop() catch { NotFound => slots.len() }
+                    let conn = http.Conn.open(cfg, now.ms)
+                    if (try rx_pool.pop()) is .Ok(reused_rx) {
+                        conn.rx = move reused_rx
+                    }
+                    if (try tx_pool.pop()) is .Ok(reused_tx) {
+                        conn.tx = move reused_tx
+                    }
                     let entry = InboxSlot {
                         fd: .Some(raw_fd)
-                        conn: http.Conn.open(cfg, now.ms)
+                        conn: move conn
                         watched: .Nothing
                         shut: false
                     }
@@ -854,7 +879,7 @@ priv fn run_inbox_shard_loop(
                         slots[slot_idx] = move entry
                     }
                     open += 1
-                    settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+                    settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
                 }
                 .Err(_) => break
             }
@@ -871,7 +896,7 @@ priv fn run_inbox_shard_loop(
                     } else {
                         drive_inbox_slot(mut slots, slot_idx, mut handler, cfg, now)
                     }
-                    settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+                    settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
                 }
             }
         }
@@ -882,7 +907,7 @@ priv fn run_inbox_shard_loop(
             if slot_idx < slots.len() && slots[slot_idx].fd is .Some(_) {
                 http.tick(mut slots[slot_idx].conn, cfg, now)
                 drive_inbox_slot(mut slots, slot_idx, mut handler, cfg, now)
-                settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut open, slot_idx, cfg)
+                settle_inbox_slot(mut poll, mut slots, mut timers, mut closed, mut rx_pool, mut tx_pool, mut open, slot_idx, cfg)
             }
         }
 
