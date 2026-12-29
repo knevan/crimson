@@ -1,5 +1,9 @@
 namespace crimson.server
 
+pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 250
+pub const DEFAULT_FLUSH_BATCH_SIZE: u64 = 64
+pub const DEFAULT_FLUSH_QUEUE_CAP: u64 = 1024
+
 /// Live runtime options shared by `crimson serve` and `crimson web`.
 pub struct ServerOptions {
     pub host: str
@@ -10,6 +14,8 @@ pub struct ServerOptions {
     pub ingest_token: Option<std.Redacted<str>> = .None
     pub max_body_bytes: u64
     pub max_connections: u64
+    pub flush_interval_ms: u64 = DEFAULT_FLUSH_INTERVAL_MS
+    pub flush_batch_size: u64 = DEFAULT_FLUSH_BATCH_SIZE
 }
 
 pub fn ServerOptions.default_serve() -> ServerOptions {
@@ -22,6 +28,8 @@ pub fn ServerOptions.default_serve() -> ServerOptions {
         ingest_token: .None
         max_body_bytes: 4 * 1024 * 1024
         max_connections: 256
+        flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS
+        flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE
     }
 }
 
@@ -35,6 +43,8 @@ pub fn ServerOptions.default_web() -> ServerOptions {
         ingest_token: .None
         max_body_bytes: 1 * 1024 * 1024
         max_connections: 128
+        flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS
+        flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE
     }
 }
 
@@ -47,6 +57,7 @@ pub struct RuntimeStats {
     pub rejected_401: u64
     pub rejected_413: u64
     pub rejected_415: u64
+    pub flush_dropped: u64
     pub next_seq: u64
     pub host_mem_available_bytes: u64
 }
@@ -60,15 +71,18 @@ pub fn RuntimeStats.empty() -> RuntimeStats {
         rejected_401: 0
         rejected_413: 0
         rejected_415: 0
+        flush_dropped: 0
         next_seq: 1
         host_mem_available_bytes: 0
     }
 }
 
-/// Stateful HTTP/1.1 handler wired directly into `http.serve_handler`.
-pub struct CrimsonHandler {
-    pub store: crimson.db.FileStore
+/// Stateful HTTP/1.1 handler wired directly into `http.serve_on_signals_handler_plain`.
+/// Sends compressed telemetry batches to a bounded channel drained periodically by TursoDB.
+pub linear struct CrimsonHandler {
+    pub tx: std.sync.Sink<crimson.db.TelemetryBatch>
     pub scratch: crimson.pipeline.WorkerScratch
+    pub comp_scratch: crimson.db.CodecScratch
     pub snappy_scratch: snappy.DecompressScratch
     pub snappy_out: Vec<u8>
     pub auth: crimson.pipeline.IngestAuthConfig
@@ -78,11 +92,22 @@ pub struct CrimsonHandler {
     pub stats: RuntimeStats
     pub read_only: bool
     pub today: crimson.core.DayKey
+    pub turso_version: str
+    pub turso_journal_mode: str
+    pub flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>
+    pub flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+    pub flush_errors: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 pub fn CrimsonHandler.new(
-    move store: crimson.db.FileStore,
+    move tx: std.sync.Sink<crimson.db.TelemetryBatch>,
     options: ServerOptions,
+    turso_version: str,
+    turso_journal_mode: str,
+    move flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
+    move flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    move flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+    initial_batches: u64,
 ) -> CrimsonHandler {
     let auth = crimson.pipeline.IngestAuthConfig.from_secret(
         options.ingest_token.clone(),
@@ -96,10 +121,10 @@ pub fn CrimsonHandler.new(
         body_timeout_ms: 15000
         write_timeout_ms: 5000
     }
-    let next_seq = store.batch_count() + 1
     CrimsonHandler {
-        store: store
+        tx: tx
         scratch: crimson.pipeline.WorkerScratch.new(4096)
+        comp_scratch: crimson.db.CodecScratch.new()
         snappy_scratch: snappy.DecompressScratch.new()
         snappy_out: Vec.new<u8>()
         auth: auth
@@ -114,12 +139,54 @@ pub fn CrimsonHandler.new(
             rejected_401: 0
             rejected_413: 0
             rejected_415: 0
-            next_seq: next_seq
+            flush_dropped: 0
+            next_seq: initial_batches + 1
             host_mem_available_bytes: 0
         }
         read_only: options.read_only
         today: crimson.core.DayKey { year: 2026, month: 12, day: 29 }
+        turso_version: turso_version.clone()
+        turso_journal_mode: turso_journal_mode.clone()
+        flushed_batches: flushed_batches
+        flushed_bytes: flushed_bytes
+        flush_errors: flush_errors
     }
+}
+
+/// Releases the channel sink (waking the periodic flusher to drain remaining batches)
+/// and drops shared atomic references held by `CrimsonHandler`.
+pub fn CrimsonHandler.release(move h: CrimsonHandler) {
+    let CrimsonHandler {
+        tx,
+        flushed_batches,
+        flushed_bytes,
+        flush_errors,
+        scratch: _,
+        comp_scratch: _,
+        snappy_scratch: _,
+        snappy_out: _,
+        auth: _,
+        limits: _,
+        redact: _,
+        miner: _,
+        stats: _,
+        read_only: _,
+        today: _,
+        turso_version: _,
+        turso_journal_mode: _,
+    } = h
+    std.sync.Sink.release(move tx)
+    std.sync.Shared.release_atomic(move flushed_batches)
+    std.sync.Shared.release_atomic(move flushed_bytes)
+    std.sync.Shared.release_atomic(move flush_errors)
+}
+
+priv fn load_shared_u64(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(s) { a => a.load(.Acquire) }
+}
+
+priv fn store_shared_u64(s: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    std.sync.Shared.with(s) { a => a.store(val, .Release) }
 }
 
 priv fn is_ingest_path(path: str) -> bool {
@@ -131,16 +198,25 @@ priv fn is_ingest_path(path: str) -> bool {
 }
 
 priv fn status_json(h: CrimsonHandler) -> str {
-    let batches = h.store.batch_count()
-    let stored_bytes = h.store.total_stored_bytes()
+    let batches = load_shared_u64(h.flushed_batches)
+    let stored_bytes = load_shared_u64(h.flushed_bytes)
+    let flush_errs = load_shared_u64(h.flush_errors)
     let patterns = h.miner.pattern_count()
-    let out = std.bytes.Bytes.with_capacity(256)
+    let out = std.bytes.Bytes.with_capacity(384)
     out.push_str("{\"ok\":true,\"version\":\"")
     out.push_str(crimson.version())
+    out.push_str("\",\"storage_engine\":\"turso\",\"journal_mode\":\"")
+    out.push_str(h.turso_journal_mode)
+    out.push_str("\",\"turso_version\":\"")
+    out.push_str(h.turso_version)
     out.push_str("\",\"batches_persisted\":")
     out.push_u64(batches)
     out.push_str(",\"bytes_persisted\":")
     out.push_u64(stored_bytes)
+    out.push_str(",\"flush_errors\":")
+    out.push_u64(flush_errs)
+    out.push_str(",\"flush_dropped\":")
+    out.push_u64(h.stats.flush_dropped)
     out.push_str(",\"otlp_accepted\":")
     out.push_u64(h.stats.otlp_accepted)
     out.push_str(",\"prom_accepted\":")
@@ -193,7 +269,7 @@ priv fn persist_batch(
 ) {
     let seq = h.stats.next_seq
     h.stats.next_seq += 1
-    let comp = crimson.db.compress_adaptive(payload, mut h.store.scratch)
+    let comp = crimson.db.compress_adaptive(payload, mut h.comp_scratch)
     let batch = crimson.db.TelemetryBatch {
         id: crimson.db.BatchId {
             node_instance_id: "local"
@@ -208,8 +284,8 @@ priv fn persist_batch(
         rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: seq * 1000 })
         trace_filter_bytes: []
     }
-    let _ = h.store.mem.write_batches([batch]) catch {
-        crimson.core.Error { .. } => crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
+    if h.tx.try_send(batch).is_err() {
+        h.stats.flush_dropped += 1
     }
 }
 
@@ -368,7 +444,8 @@ impl http.Handler for CrimsonHandler {
         }
 
         if method == "GET" && path == "/api/v1/query" {
-            let vec_json = format_prom_vector_json("crimson_batches_persisted", h.store.batch_count().to_f64(), 1700000000.0)
+            let total_batches = load_shared_u64(h.flushed_batches)
+            let vec_json = format_prom_vector_json("crimson_batches_persisted", total_batches.to_f64(), 1700000000.0)
             http.write_bytes_response(mut tx, 200, "application/json", std.bytes.of_str(vec_json).view_of(), date, close)
             return
         }
@@ -406,10 +483,97 @@ priv fn parse_ipv4_host_u32(host: str) -> u32 fails { crimson.core.Error } {
     (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
 }
 
-/// Starts the live HTTP server for `crimson serve` or `crimson web`.
+priv fn flush_pending_to_turso(
+    turso: crimson.db.turso.NativeDriver,
+    mut pending: Vec<crimson.db.TelemetryBatch>,
+    flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
+    flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { crimson.db.turso.TursoC } {
+    if pending.is_empty() {
+        return
+    }
+    let write_res = try turso.write_batches(pending.view_of())
+    pending.clear()
+    if write_res.is_err() {
+        std.sync.Shared.with(flush_errors) { a => let _ = a.fetch_add(1, .AcqRel) }
+        return
+    }
+    match try turso.batch_count() {
+        .Ok(c) => store_shared_u64(flushed_batches, c)
+        .Err(_) => {}
+    }
+    match try turso.total_bytes() {
+        .Ok(b) => store_shared_u64(flushed_bytes, b)
+        .Err(_) => {}
+    }
+}
+
+/// Drains queued telemetry batches on the calling thread and commits them periodically to TursoDB.
+/// Bounded latency: flushes whenever `pending.len() >= flush_batch_size` or `flush_interval_ms`
+/// has elapsed since the previous flush, even under continuous traffic.
+priv fn run_periodic_flusher(
+    ch: std.sync.Channel<crimson.db.TelemetryBatch>,
+    turso: crimson.db.turso.NativeDriver,
+    flush_interval_ms: u64,
+    flush_batch_size: u64,
+    flushed_batches: std.sync.Shared<std.sync.Atomic<u64>>,
+    flushed_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    flush_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { crimson.db.turso.TursoC, std.sys.Clock } {
+    let interval_ms = if flush_interval_ms == 0 { DEFAULT_FLUSH_INTERVAL_MS } else { flush_interval_ms }
+    let max_batch = if flush_batch_size == 0 { DEFAULT_FLUSH_BATCH_SIZE } else { flush_batch_size }
+    let pending = Vec.with_capacity<crimson.db.TelemetryBatch>(max_batch)
+    let last_flush_ms = std.sys.Clock.now() / 1_000_000
+
+    loop {
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let elapsed_ms = if now_ms >= last_flush_ms { now_ms - last_flush_ms } else { 0 }
+        let wait_ms = if pending.is_empty() {
+            interval_ms
+        } else if elapsed_ms >= interval_ms {
+            flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+            last_flush_ms = now_ms
+            interval_ms
+        } else {
+            interval_ms - elapsed_ms
+        }
+        let recv_res = ch.recv_timeout(wait_ms * 1_000_000)
+        if recv_res is .Err(err) {
+            match err {
+                .Timeout => {
+                    if !pending.is_empty() {
+                        flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                        last_flush_ms = std.sys.Clock.now() / 1_000_000
+                    }
+                }
+                .Closed => {
+                    let _ = ch.drain(mut pending)
+                    flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                    break
+                }
+            }
+        } else if recv_res is .Ok(first) {
+            if pending.is_empty() {
+                last_flush_ms = std.sys.Clock.now() / 1_000_000
+            }
+            pending.push(first.clone())
+            let _ = ch.drain(mut pending)
+            let after_ms = std.sys.Clock.now() / 1_000_000
+            let after_elapsed = if after_ms >= last_flush_ms { after_ms - last_flush_ms } else { 0 }
+            if pending.len() >= max_batch || after_elapsed >= interval_ms {
+                flush_pending_to_turso(turso, mut pending, flushed_batches, flushed_bytes, flush_errors)
+                last_flush_ms = after_ms
+            }
+        }
+    }
+}
+
+/// Starts the live HTTP server for `crimson serve` or `crimson web` backed by embedded TursoDB
+/// with a dedicated periodic batch flusher on the main thread.
 pub fn run_http_server(
     options: ServerOptions,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { crimson.core.Error } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, crimson.db.turso.TursoC, std.Unsafe } fails { crimson.core.Error } {
     let auth_cfg = crimson.pipeline.IngestAuthConfig.from_secret(
         options.ingest_token.clone(),
         options.allow_insecure_non_loopback,
@@ -417,46 +581,156 @@ pub fn run_http_server(
     if !options.read_only {
         crimson.pipeline.validate_bind_auth(options.host, auth_cfg)?
     }
-    let store = crimson.db.FileStore.open(options.data_dir)?
-    let handler = CrimsonHandler.new(move store, options)
+    std.sys.Fs.make_dir_all(options.data_dir) catch {
+        e => fail crimson.core.Error.storage("failed to create data_dir '${options.data_dir}': ${std.text.show(e)}")
+    }
+    let db_path = std.path.join(options.data_dir, "crimson.db")
+    let turso = crimson.db.turso.NativeDriver.open(crimson.db.turso.NativeOptions.local_mvcc(db_path))?
+    defer {
+        turso.close()
+    }
+    let turso_ver = turso.libversion()
+    let turso_mode = turso.journal_mode()?
+    let turso_batches = turso.batch_count()?
+    let turso_bytes = turso.total_bytes()?
 
     // Best-effort initial Linux host metrics snapshot (no-op on Windows).
-    match try crimson.probe.host.collect_linux_host_metrics() {
-        .Ok(snap) => { handler.stats.host_mem_available_bytes = snap.mem_available_bytes }
-        .Err(_) => {}
+    let init_host_mem: u64 = match try crimson.probe.host.collect_linux_host_metrics() {
+        .Ok(snap) => snap.mem_available_bytes
+        .Err(_) => 0
     }
 
     let addr = parse_ipv4_host_u32(options.host)?
-    let listener = http.listen_on(addr, options.port) catch {
-        e => fail crimson.core.Error.transport("failed to bind ${options.host}:${std.text.show(options.port)}: ${std.text.show(e)}")
-    }
-    defer {
-        let _ = try std.sys.Fs.close(move listener)
-    }
     let mode_label = if options.read_only { "web" } else { "serve" }
     let _ = try std.sys.Stdio.write_out(
-        "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir})\n"
+        "crimson ${mode_label} listening on http://${options.host}:${std.text.show(options.port)} (data: ${options.data_dir}, engine: turso ${turso_mode}, db_batches: ${std.text.show(turso_batches)}, flush_ms: ${std.text.show(options.flush_interval_ms)})\n"
     )
-    let http_cfg = http.Config {
-        max_body: options.max_body_bytes
-        idle_ms: 60000
-        read_progress_ms: 15000
-        write_ms: 30000
-    }
-    http.serve_handler(listener, mut handler, http_cfg, options.max_connections) catch {
-        e => {
-            let _ = try handler.store.flush_all()
-            fail crimson.core.Error.transport("HTTP server error: ${std.text.show(e)}")
+
+    let ch = std.sync.Channel.new<crimson.db.TelemetryBatch>(DEFAULT_FLUSH_QUEUE_CAP)
+    let flushed_batches = std.sync.Shared.new_atomic<u64>(turso_batches)
+    let flushed_bytes = std.sync.Shared.new_atomic<u64>(turso_bytes)
+    let flush_errors = std.sync.Shared.new_atomic<u64>(0)
+    let srv_opts = options.clone()
+    let srv_ver = turso_ver.clone()
+    let srv_mode = turso_mode.clone()
+
+    let server_res: Result<(), crimson.core.Error> = scope {
+        let srv_task = fork {
+            let tx = ch.sink()
+            let srv_flushed_batches = flushed_batches.share()
+            let srv_flushed_bytes = flushed_bytes.share()
+            let srv_flush_errors = flush_errors.share()
+            let handler = CrimsonHandler.new(
+                move tx,
+                srv_opts,
+                srv_ver,
+                srv_mode,
+                move srv_flushed_batches,
+                move srv_flushed_bytes,
+                move srv_flush_errors,
+                turso_batches,
+            )
+            handler.stats.host_mem_available_bytes = init_host_mem
+            defer {
+                handler.release()
+            }
+            let listener = http.listen_on(addr, srv_opts.port) catch {
+                e => fail crimson.core.Error.transport("failed to bind ${srv_opts.host}:${std.text.show(srv_opts.port)}: ${std.text.show(e)}")
+            }
+            defer {
+                let _ = try std.sys.Fs.close(move listener)
+            }
+            let http_cfg = http.Config {
+                max_body: srv_opts.max_body_bytes
+                idle_ms: 60000
+                read_progress_ms: 15000
+                write_ms: 30000
+            }
+            let serve_res = match try std.sys.Signals.open([.Int, .Term]) {
+                .Ok(watcher) => {
+                    defer {
+                        let _ = try std.sys.SignalWatcher.close(move watcher)
+                    }
+                    let so = http.ServeOptions {
+                        addr: addr
+                        config: http_cfg
+                        max_conns: srv_opts.max_connections
+                        tick_ms: .None
+                        drain_ms: 2000
+                    }
+                    try http.serve_on_signals_handler_plain(listener, mut handler, watcher, so)
+                }
+                .Err(_) => {
+                    try http.serve_handler(listener, mut handler, http_cfg, srv_opts.max_connections)
+                }
+            }
+            if serve_res is .Err(e) {
+                fail crimson.core.Error.transport("HTTP server error: ${std.text.show(e)}")
+            }
         }
+        run_periodic_flusher(
+            ch,
+            turso,
+            options.flush_interval_ms,
+            options.flush_batch_size,
+            flushed_batches,
+            flushed_bytes,
+            flush_errors,
+        )
+        srv_task.join()
     }
-    handler.store.flush_all()?
+    std.sync.Channel.release(move ch)
+    std.sync.Shared.release_atomic(move flushed_batches)
+    std.sync.Shared.release_atomic(move flushed_bytes)
+    std.sync.Shared.release_atomic(move flush_errors)
+    server_res?
 }
 
-/// Runs the live JSON-RPC 2.0 MCP server over `stdin`/`stdout` with prompt-injection framing.
+/// Returns a compact JSON summary of the embedded TursoDB database in `data_dir`.
+pub fn format_db_info_json(
+    data_dir: str,
+) -> str needs { std.sys.Fs, crimson.db.turso.TursoC, std.Unsafe } fails { crimson.core.Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        e => fail crimson.core.Error.storage("failed to create data_dir '${data_dir}': ${std.text.show(e)}")
+    }
+    let db_path = std.path.join(data_dir, "crimson.db")
+    let turso = crimson.db.turso.NativeDriver.open(crimson.db.turso.NativeOptions.local_mvcc(db_path))?
+    defer {
+        turso.close()
+    }
+    let ver = turso.libversion()
+    let mode = turso.journal_mode()?
+    let batches = turso.batch_count()?
+    let bytes = turso.total_bytes()?
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"engine\":\"turso\",\"journal_mode\":")
+    std.json.push_str_with(mut out, mode, std.json.PutStrOptions {})
+    out.push_str(",\"libversion\":")
+    std.json.push_str_with(mut out, ver, std.json.PutStrOptions {})
+    out.push_str(",\"batches\":")
+    out.push_u64(batches)
+    out.push_str(",\"bytes\":")
+    out.push_u64(bytes)
+    out.push_str(",\"db_path\":")
+    std.json.push_str_with(mut out, db_path, std.json.PutStrOptions {})
+    out.push_str("}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"engine\":\"turso\"}"
+    }
+}
+
+/// Runs the live JSON-RPC 2.0 MCP server over `stdin`/`stdout` backed by embedded TursoDB MVCC.
 pub fn run_mcp_stdio(
     data_dir: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { crimson.core.Error } {
-    let store = crimson.db.FileStore.open(data_dir)?
+) needs { std.sys.Fs, std.sys.Stdio, crimson.db.turso.TursoC, std.Unsafe } fails { crimson.core.Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        e => fail crimson.core.Error.storage("failed to create data_dir '${data_dir}': ${std.text.show(e)}")
+    }
+    let db_path = std.path.join(data_dir, "crimson.db")
+    let turso = crimson.db.turso.NativeDriver.open(crimson.db.turso.NativeOptions.local_mvcc(db_path))?
+    defer {
+        turso.close()
+    }
     let catalog = crimson.mcp.build_readonly_catalog()?
     let session = mcp.Session.new(
         mcp.Session.Config.new("crimson", crimson.version()),
@@ -485,7 +759,10 @@ pub fn run_mcp_stdio(
             line_buf.clear()
             if ev is .Some(event) {
                 if event is .CallTool { call } {
-                    let text = "{\"batches_persisted\":${std.text.show(store.batch_count())},\"bytes_persisted\":${std.text.show(store.total_stored_bytes())}}"
+                    let batches = turso.batch_count() catch { crimson.core.Error { .. } => 0 }
+                    let bytes = turso.total_bytes() catch { crimson.core.Error { .. } => 0 }
+                    let mode = turso.journal_mode() catch { crimson.core.Error { .. } => "mvcc" }
+                    let text = "{\"storage_engine\":\"turso\",\"journal_mode\":\"${mode}\",\"batches_persisted\":${std.text.show(batches)},\"bytes_persisted\":${std.text.show(bytes)}}"
                     let result = crimson.mcp.frame_untrusted_payload(call.name, text, crimson.mcp.SafetyOptions.strict())
                     let _ = session.reply_tool(call.id, move result)
                 }

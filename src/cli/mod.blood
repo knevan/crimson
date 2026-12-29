@@ -25,6 +25,7 @@ pub enum Command {
     Slo
     Export
     Query
+    DbInfo
     CheckConfig
     Help
     Version
@@ -119,6 +120,8 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
         .Export
     } else if cmd_str == "query" {
         .Query
+    } else if cmd_str == "db-info" {
+        .DbInfo
     } else {
         .Help
     }
@@ -213,7 +216,7 @@ priv fn self_check_defaults() -> bool {
     ok_local && ok_sync && ok_day && ok_budget && ok_range && ok_counters
 }
 
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, crimson.db.turso.TursoC, std.Unsafe } {
     let parsed = parse_cli(std.os.args())
     let env_token: Option<std.Redacted<str>> = if parsed.auth_token_env.is_empty() {
         .None
@@ -278,6 +281,16 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
                 } else {
                     std.sys.Stdio.write_out("${crimson.name()} ${crimson.version()}\n")?
                 }
+                0u8
+            }
+            .DbInfo => {
+                let info = crimson.server.format_db_info_json(parsed.data_dir) catch {
+                    err => {
+                        std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                        return 1u8
+                    }
+                }
+                std.sys.Stdio.write_out("${info}\n")?
                 0u8
             }
             .CheckConfig => {

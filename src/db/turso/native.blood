@@ -23,12 +23,13 @@ pub enum NativeStatus {
     Ready
 }
 
-/// Safe handle wrapping the isolated native TursoDB FFI boundary.
-/// Pure-Blood builds remain 100% free of `unsafe` blocks outside this module.
+/// Safe handle wrapping the statically embedded native TursoDB C API runtime.
+/// All raw FFI / `std.Unsafe` operations stay strictly inside `crimson.db.turso`.
 pub struct NativeDriver {
     pub options: NativeOptions
     pub status: NativeStatus
     pub connected: bool
+    priv raw_handle: u64
 }
 
 pub fn NativeOptions.local_mvcc(path: str) -> NativeOptions {
@@ -76,22 +77,94 @@ pub fn NativeOptions.has_encryption(options: NativeOptions) -> bool {
     options.encryption_key.is_some()
 }
 
-/// Returns `NativeStatus.Unlinked` when Crimson is compiled without the native TursoDB C library.
+/// Returns `NativeStatus.Ready` when Crimson is compiled with statically embedded TursoDB.
 pub fn native_backend_status() -> NativeStatus {
-    .Unlinked
+    .Ready
 }
 
-/// Validates options and prepares the native TursoDB boundary handle.
-/// Returns a typed storage error when the native TursoDB runtime is not linked.
-pub fn NativeDriver.open(move options: NativeOptions) -> NativeDriver fails { crimson.core.Error } {
+/// Validates options, opens the embedded TursoDB database file, enables MVCC when requested,
+/// and applies all pending schema migrations.
+pub fn NativeDriver.open(move options: NativeOptions) -> NativeDriver needs { TursoC } fails { crimson.core.Error } {
     options.validate()?
-    let status = native_backend_status()
-    if status == .Unlinked {
-        fail crimson.core.Error.storage(
-            "native TursoDB engine is not linked in this build; use MemoryStore for tests or link TursoDB C API"
-        )
+    let handle = ffi_open(options.local_path, options.mvcc_enabled, options.busy_timeout_ms)?
+    errdefer {
+        ffi_close(handle)
     }
-    NativeDriver { options: options, status: status, connected: false }
+    ffi_apply_schema(handle)?
+    NativeDriver {
+        options: options
+        status: .Ready
+        connected: true
+        raw_handle: handle
+    }
+}
+
+/// Closes the underlying embedded TursoDB connection handle.
+pub fn NativeDriver.close(mut d: NativeDriver) needs { TursoC } {
+    if d.connected && d.raw_handle != 0 {
+        ffi_close(d.raw_handle)
+        d.raw_handle = 0
+        d.connected = false
+    }
+}
+
+/// Returns the embedded TursoDB SQLite-compatibility library version string.
+pub fn NativeDriver.libversion(_d: NativeDriver) -> str needs { TursoC } {
+    ffi_libversion()
+}
+
+/// Executes a SQL statement on the embedded TursoDB connection.
+pub fn NativeDriver.exec(d: NativeDriver, sql: str) needs { TursoC } fails { crimson.core.Error } {
+    if !d.connected || d.raw_handle == 0 {
+        fail crimson.core.Error.storage("TursoDB handle is closed")
+    }
+    ffi_exec(d.raw_handle, sql)?
+}
+
+/// Returns the active journal mode reported by TursoDB (e.g. `"mvcc"` or `"wal"`).
+pub fn NativeDriver.journal_mode(d: NativeDriver) -> str needs { TursoC, std.Unsafe } fails { crimson.core.Error } {
+    if !d.connected || d.raw_handle == 0 {
+        fail crimson.core.Error.storage("TursoDB handle is closed")
+    }
+    ffi_query_journal_mode(d.raw_handle)?
+}
+
+/// Persists telemetry batches idempotently inside a single TursoDB transaction.
+pub fn NativeDriver.write_batches(
+    d: NativeDriver,
+    batches: [crimson.db.TelemetryBatch],
+) -> crimson.db.WriteOutcome needs { TursoC } fails { crimson.core.Error } {
+    if !d.connected || d.raw_handle == 0 {
+        fail crimson.core.Error.storage("TursoDB handle is closed")
+    }
+    ffi_write_batches(d.raw_handle, batches)?
+}
+
+/// Returns the number of persisted telemetry batches in TursoDB.
+pub fn NativeDriver.batch_count(d: NativeDriver) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    if !d.connected || d.raw_handle == 0 {
+        fail crimson.core.Error.storage("TursoDB handle is closed")
+    }
+    ffi_batch_count(d.raw_handle)?
+}
+
+/// Returns the total persisted payload bytes in TursoDB.
+pub fn NativeDriver.total_bytes(d: NativeDriver) -> u64 needs { TursoC } fails { crimson.core.Error } {
+    if !d.connected || d.raw_handle == 0 {
+        fail crimson.core.Error.storage("TursoDB handle is closed")
+    }
+    ffi_total_bytes(d.raw_handle)?
+}
+
+/// Loads up to `limit` batch payloads ordered by sequence number.
+pub fn NativeDriver.load_batch_payloads(
+    d: NativeDriver,
+    limit: u64,
+) -> Vec<Vec<u8>> needs { TursoC, std.Unsafe } fails { crimson.core.Error } {
+    if !d.connected || d.raw_handle == 0 {
+        fail crimson.core.Error.storage("TursoDB handle is closed")
+    }
+    ffi_load_batch_payloads(d.raw_handle, limit)?
 }
 
 /// Triggers an explicit logical CDC `push`/`pull` sync pass against TursoDB's `--sync-server`.
@@ -110,6 +183,7 @@ test "NativeOptions validates local MVCC and self-hosted TursoDB sync server set
     local.validate()?
     assert local.mvcc_enabled
     assert !local.has_encryption()
+    assert native_backend_status() == .Ready
 
     let synced = NativeOptions.with_sync_server(
         "./data/crimson.db",
@@ -120,5 +194,86 @@ test "NativeOptions validates local MVCC and self-hosted TursoDB sync server set
     synced.validate()?
 
     assert (try NativeOptions.local_mvcc("").validate()).is_err()
-    assert (try NativeDriver.open(move local)).is_err()
+}
+
+test "embedded TursoDB opens on disk, persists across reopen, deduplicates, and supports concurrent MVCC reads and writes" {
+    provide { std.Unsafe } {
+        provide { TursoC } {
+            provide { std.sys.Host } {
+                let td = std.r#test.TempDir.with_prefix("crimson-turso-")?
+                defer {
+                    td.close_quiet()
+                }
+                let db_path = td.join("crimson.db")?
+
+                let d1 = NativeDriver.open(NativeOptions.local_mvcc(db_path))?
+                let ver = d1.libversion()
+                assert !ver.is_empty()
+                let jmode = d1.journal_mode()?
+                assert jmode == "mvcc"
+
+                let day = crimson.core.DayKey { year: 2026, month: 12, day: 29 }
+                let b1 = crimson.db.TelemetryBatch {
+                    id: crimson.db.BatchId {
+                        node_instance_id: "win-node"
+                        batch_seq: crimson.core.BatchSeq { value: 1 }
+                    }
+                    day: day
+                    signal: .Logs
+                    schema_version: crimson.db.CURRENT_SCHEMA_VERSION
+                    compression: .None
+                    payload: std.bytes.of_str("hello-turso-mvcc")
+                    raw_len: 16
+                    rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: 1000 })
+                    trace_filter_bytes: []
+                }
+                let w1 = d1.write_batches([b1.clone()])?
+                assert w1.inserted == 1
+                assert w1.deduplicated == 0
+
+                // Duplicate insert must be ignored idempotently.
+                let w2 = d1.write_batches([b1])?
+                assert w2.inserted == 0
+                assert w2.deduplicated == 1
+                assert d1.batch_count()? == 1
+
+                // Open a second concurrent connection (reader + writer) under MVCC.
+                let d2 = NativeDriver.open(NativeOptions.local_mvcc(db_path))?
+                assert d2.batch_count()? == 1
+                let b2 = crimson.db.TelemetryBatch {
+                    id: crimson.db.BatchId {
+                        node_instance_id: "win-node"
+                        batch_seq: crimson.core.BatchSeq { value: 2 }
+                    }
+                    day: day
+                    signal: .Traces
+                    schema_version: crimson.db.CURRENT_SCHEMA_VERSION
+                    compression: .None
+                    payload: std.bytes.of_str("second-concurrent-batch")
+                    raw_len: 23
+                    rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: 2000 })
+                    trace_filter_bytes: []
+                }
+                // Write on d2 while d1 stays open and reads.
+                let w3 = d2.write_batches([b2])?
+                assert w3.inserted == 1
+                assert d1.batch_count()? == 2
+                assert d2.total_bytes()? == 39
+
+                d2.close()
+                d1.close()
+
+                // Reopen from disk and verify durable persistence.
+                let d3 = NativeDriver.open(NativeOptions.local_mvcc(db_path))?
+                defer {
+                    d3.close()
+                }
+                assert d3.batch_count()? == 2
+                let payloads = d3.load_batch_payloads(10)?
+                assert payloads.len() == 2
+                assert payloads[0] == std.bytes.of_str("hello-turso-mvcc")
+                assert payloads[1] == std.bytes.of_str("second-concurrent-batch")
+            }
+        }
+    }
 }
