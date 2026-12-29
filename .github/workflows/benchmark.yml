@@ -186,7 +186,7 @@ jobs:
           path: bench-out/
 
   compare-engines:
-    name: Compare vs Tempo / VictoriaTraces / Jaeger / OpenObserve
+    name: Compare vs Tempo / VictoriaTraces / Jaeger / OpenObserve / Loki / VictoriaLogs
     needs: platform-bench
     if: inputs.run_comparison
     runs-on: ubuntu-latest
@@ -205,6 +205,8 @@ jobs:
           docker pull victoriametrics/victoria-traces:latest
           docker pull jaegertracing/jaeger:latest
           docker pull public.ecr.aws/zinclabs/openobserve:latest
+          docker pull grafana/loki:latest
+          docker pull victoriametrics/victoria-logs:latest
 
       - name: Run container comparison harness
         run: |

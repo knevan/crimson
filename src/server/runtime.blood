@@ -194,16 +194,19 @@ pub fn CrimsonHandler.release(move h: CrimsonHandler) {
     std.sync.Shared.release_atomic(move flush_errors)
 }
 
+@inline
 priv fn load_shared_u64(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
     std.sync.Shared.with(s) { a => a.load(.Acquire) }
 }
 
+@inline
 priv fn add_shared_u64(s: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
     if delta > 0 {
         std.sync.Shared.with(s) { a => let _ = a.fetch_add(delta, .AcqRel) }
     }
 }
 
+@inline
 priv fn is_ingest_path(path: str) -> bool {
     path == "/v1/traces"
         || path == "/v1/logs"
@@ -482,6 +485,330 @@ impl http.Handler for CrimsonHandler {
     }
 }
 
+@inline
+priv fn header_str_opt_head(head: http.RequestHead, rx: [u8], name: str) -> Option<str> {
+    match try http.header(rx, head, name) {
+        .Ok(sp) => {
+            let s_off = sp.off.to_u64()
+            let s_len = sp.len.to_u64()
+            match try std.text.from_utf8_slice(rx[s_off..(s_off + s_len)]) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn build_crimson_router() -> http.Router fails { crimson.core.Error } {
+    let rb = http.RouterBuilder.new()
+    try {
+        rb.add(.Post, "/v1/traces", 1u32)?
+        rb.add(.Post, "/v1/logs", 2u32)?
+        rb.add(.Post, "/v1/metrics", 3u32)?
+        rb.add(.Post, "/api/v1/write", 4u32)?
+        rb.add(.Post, "/loki/api/v1/push", 5u32)?
+        rb.add(.Get, "/api/status", 6u32)?
+        rb.add(.Get, "/api/health", 7u32)?
+        rb.add(.Get, "/status", 8u32)?
+        rb.add(.Get, "/openapi.json", 9u32)?
+        rb.add(.Get, "/api/patterns", 10u32)?
+        rb.add(.Get, "/api/v1/query", 11u32)?
+        rb.add(.Get, "/api/stream", 12u32)?
+        rb.compile()?
+    } catch {
+        e => fail crimson.core.Error.invalid_config("failed to compile HTTP router: ${std.text.show(e)}")
+    }
+}
+
+priv fn handle_app_request(mut h: CrimsonHandler, mut req: http.Request) -> http.Response {
+    if req.match_status == 404 {
+        return http.Response {
+            status: 404
+            content_type: "application/json"
+            headers: ""
+            body: .Text("{\"error\":\"not found\"}")
+        }
+    }
+    if req.match_status == 405 {
+        let hdrs = if req.allow.is_empty() { "" } else { "Allow: ${req.allow}\r\n" }
+        return http.Response {
+            status: 405
+            content_type: "application/json"
+            headers: hdrs
+            body: .Text("{\"error\":\"method not allowed\"}")
+        }
+    }
+    let rx: [u8] = req.rx.view_of()
+    let path = http.path(rx, req.head)
+    let method = http.method_name(req.head.method)
+    let b_off = req.body_span.off.to_u64()
+    let b_len = req.body_span.len.to_u64()
+    let body = rx[b_off..(b_off + b_len)]
+
+    if method == "POST" && is_ingest_path(path) {
+        if h.read_only {
+            return http.Response {
+                status: 405
+                content_type: "application/json"
+                headers: ""
+                body: .Text("{\"error\":\"server is in read-only mode\"}")
+            }
+        }
+        if h.auth.expected_key_sha256.is_some() {
+            let auth_hdr = header_str_opt_head(req.head, rx, "authorization")
+            if (try crimson.pipeline.verify_ingest_auth(h.auth, auth_hdr)).is_err() {
+                h.stats.rejected_401 += 1
+                return http.Response {
+                    status: 401
+                    content_type: "application/json"
+                    headers: ""
+                    body: .Text("{\"error\":\"unauthorized\"}")
+                }
+            }
+        }
+    }
+
+    if method == "POST" && (path == "/v1/traces" || path == "/v1/logs" || path == "/v1/metrics") {
+        let ct = header_str_opt_head(req.head, rx, "content-type") ?? "application/json"
+        let ce = header_str_opt_head(req.head, rx, "content-encoding")
+        let reply = crimson.pipeline.handle_otlp_http(path, ct, ce, body, h.limits, h.redact, mut h.scratch)
+        if reply.status == 200 {
+            let scrubbed = h.scratch.decoded_body[0..reply.decoded_bytes]
+            if reply.signal is .Some(sig) {
+                if sig == .Logs {
+                    match try std.text.from_utf8_slice(scrubbed) {
+                        .Ok(txt) => { h.miner.ingest(txt, h.stats.next_seq * 1000) }
+                        .Err(_) => {}
+                    }
+                }
+                persist_batch(mut h, sig, scrubbed)
+            }
+            h.stats.otlp_accepted += 1
+            return http.Response {
+                status: 200
+                content_type: "application/json"
+                headers: ""
+                body: .Text("{}")
+            }
+        }
+        if reply.status == 413 { h.stats.rejected_413 += 1 }
+        else if reply.status == 415 { h.stats.rejected_415 += 1 }
+        else { h.stats.rejected_400 += 1 }
+        return http.Response {
+            status: reply.status
+            content_type: "application/json"
+            headers: ""
+            body: .Text("{\"error\":\"rejected\",\"status\":${std.text.show(reply.status)}}")
+        }
+    }
+
+    if method == "POST" && path == "/api/v1/write" {
+        match try crimson.pipeline.decode_prom_remote_write(body, h.limits.max_decompressed_bytes, mut h.snappy_scratch, mut h.snappy_out) {
+            .Ok(sum) => {
+                persist_batch(mut h, .Metrics, h.snappy_out[0..sum.decoded_bytes])
+                h.stats.prom_accepted += 1
+                return http.Response { status: 204, content_type: "", headers: "", body: .Empty }
+            }
+            .Err(_) => {
+                h.stats.rejected_400 += 1
+                return http.Response {
+                    status: 400
+                    content_type: "application/json"
+                    headers: ""
+                    body: .Text("{\"error\":\"invalid prometheus write\"}")
+                }
+            }
+        }
+    }
+
+    if method == "POST" && path == "/loki/api/v1/push" {
+        let ct = header_str_opt_head(req.head, rx, "content-type") ?? "application/json"
+        if ct.contains("protobuf") {
+            match try crimson.pipeline.handle_loki_push_proto(body, h.limits.max_decompressed_bytes, mut h.snappy_scratch, h.redact, mut h.snappy_out) {
+                .Ok(_) => {
+                    persist_batch(mut h, .Logs, h.snappy_out.view_of())
+                    h.stats.loki_accepted += 1
+                    return http.Response { status: 204, content_type: "", headers: "", body: .Empty }
+                }
+                .Err(_) => {
+                    h.stats.rejected_400 += 1
+                    return http.Response {
+                        status: 400
+                        content_type: "application/json"
+                        headers: ""
+                        body: .Text("{\"error\":\"invalid loki proto\"}")
+                    }
+                }
+            }
+        }
+        let copy = body.to_vec()
+        let slice = copy.items.slice_mut(0, copy.len())
+        match try crimson.pipeline.handle_loki_push_json(mut slice, h.redact) {
+            .Ok(_) => {
+                match try std.text.from_utf8_slice(copy.view_of()) {
+                    .Ok(txt) => { h.miner.ingest(txt, h.stats.next_seq * 1000) }
+                    .Err(_) => {}
+                }
+                persist_batch(mut h, .Logs, copy.view_of())
+                h.stats.loki_accepted += 1
+                return http.Response { status: 204, content_type: "", headers: "", body: .Empty }
+            }
+            .Err(_) => {
+                h.stats.rejected_400 += 1
+                return http.Response {
+                    status: 400
+                    content_type: "application/json"
+                    headers: ""
+                    body: .Text("{\"error\":\"invalid loki json\"}")
+                }
+            }
+        }
+    }
+
+    if method == "GET" && (path == "/api/status" || path == "/api/health") {
+        return http.Response {
+            status: 200
+            content_type: "application/json"
+            headers: ""
+            body: .Text(status_json(h))
+        }
+    }
+
+    if method == "GET" && path == "/status" {
+        return http.Response {
+            status: 200
+            content_type: "text/html; charset=utf-8"
+            headers: ""
+            body: .Text("<!doctype html><html><body><h1>Crimson Status</h1><pre>${status_json(h)}</pre></body></html>")
+        }
+    }
+
+    if method == "GET" && path == "/openapi.json" {
+        return http.Response {
+            status: 200
+            content_type: "application/json"
+            headers: ""
+            body: .Text(openapi_spec_json())
+        }
+    }
+
+    if method == "GET" && path == "/api/patterns" {
+        return http.Response {
+            status: 200
+            content_type: "application/json"
+            headers: ""
+            body: .Text(patterns_json(h))
+        }
+    }
+
+    if method == "GET" && path == "/api/v1/query" {
+        let total_batches = load_shared_u64(h.flushed_batches)
+        let vec_json = format_prom_vector_json("crimson_batches_persisted", total_batches.to_f64(), 1700000000.0)
+        return http.Response {
+            status: 200
+            content_type: "application/json"
+            headers: ""
+            body: .Text(vec_json)
+        }
+    }
+
+    if method == "GET" && path == "/api/stream" {
+        let sse = format_sse_event("status", .Some(std.text.show(h.stats.next_seq)), status_json(h))
+        return http.Response {
+            status: 200
+            content_type: "text/event-stream"
+            headers: "Connection: close\r\n"
+            body: .Text(sse)
+        }
+    }
+
+    http.Response {
+        status: 404
+        content_type: "application/json"
+        headers: ""
+        body: .Text("{\"error\":\"not found\"}")
+    }
+}
+
+priv fn release_shared_handler(move s: std.sync.Shared<std.sync.Mutex<CrimsonHandler>>) {
+    std.sync.Shared.release_mutex_with(move s) { move h => h.release() }
+}
+
+priv layer CrimsonUringApp(move shared: std.sync.Shared<std.sync.Mutex<CrimsonHandler>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/traces", 1u32)?
+        b.add(.Post, "/v1/logs", 2u32)?
+        b.add(.Post, "/v1/metrics", 3u32)?
+        b.add(.Post, "/api/v1/write", 4u32)?
+        b.add(.Post, "/loki/api/v1/push", 5u32)?
+        b.add(.Get, "/api/status", 6u32)?
+        b.add(.Get, "/api/health", 7u32)?
+        b.add(.Get, "/status", 8u32)?
+        b.add(.Get, "/openapi.json", 9u32)?
+        b.add(.Get, "/api/patterns", 10u32)?
+        b.add(.Get, "/api/v1/query", 11u32)?
+        b.add(.Get, "/api/stream", 12u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        std.sync.Shared.with_mutex(shared) { mut h =>
+            handle_app_request(mut h, mut req)
+        }
+    }
+
+    defer release_shared_handler(move shared)
+}
+
+/// Attempts to serve `listener_raw` with Blood `http`'s Linux `io_uring` reactor.
+/// Returns `.None` when `io_uring` ran and stopped cleanly; returns `.Some(handler)` on
+/// non-Linux hosts or when `io_uring` is unavailable so the caller falls back cleanly to `Poll`.
+priv fn try_serve_crimson_uring(
+    listener_raw: i32,
+    move handler: CrimsonHandler,
+    http_cfg: http.Config,
+    max_conns: u64,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
+) -> Option<CrimsonHandler> needs { std.sys.Net, std.sys.Clock } {
+    if !std.os.linux() {
+        return .Some(move handler)
+    }
+    let router = match try build_crimson_router() {
+        .Ok(r) => r
+        .Err(_) => return .Some(move handler)
+    }
+    let shared = std.sync.Shared.new_mutex<CrimsonHandler>(move handler)
+    let app_shared = shared.share()
+    let lfd = std.os.from_raw(listener_raw)
+    let so = http.ServeOptions {
+        config: http_cfg
+        max_conns: max_conns
+        tick_ms: .Some(50u64)
+        drain_ms: 2000u64
+    }
+    let run_res = provide { CrimsonUringApp(move app_shared) } {
+        try http.try_serve_router_uring(lfd, router, so) { _ms =>
+            if stop_flag.value.load(.Acquire) { .Stop } else { .Continue }
+        }
+    }
+    let _ = std.os.into_raw(move lfd)
+    match run_res {
+        .Ok(.Stopped) => {
+            std.sync.Shared.release_mutex_with(move shared) { move h => h.release() }
+            .None
+        }
+        _ => {
+            match std.sync.Shared.try_unwrap_mutex(move shared) {
+                .Ok(h) => .Some(move h)
+                .Err(s) => {
+                    std.sync.Shared.release_mutex_with(move s) { move h => h.release() }
+                    .None
+                }
+            }
+        }
+    }
+}
+
 priv fn parse_ipv4_host_u32(host: str) -> u32 fails { crimson.core.Error } {
     let h = host.trim()
     if h == "localhost" {
@@ -605,6 +932,7 @@ priv fn run_periodic_flusher(
     }
 }
 
+@inline
 priv fn shard_flow(got: Result<u64, std.sys.IoError>) -> http.Flow {
     match got {
         .Ok(n) => if n == 0 { .Ended } else { .Moved { n } }
@@ -797,7 +1125,7 @@ priv fn drive_inbox_slot(
 /// and zero shared handler locks.
 priv fn run_inbox_shard_loop(
     move spec: InboxShardSpec,
-    stop_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let InboxShardSpec { poll, inbox, handler, cfg, max_conns } = move spec
     let slots: Vec<InboxSlot> = Vec.with_capacity<InboxSlot>(32)
@@ -826,7 +1154,7 @@ priv fn run_inbox_shard_loop(
     }
 
     loop {
-        if stop_flag.load(.Acquire) {
+        if stop_flag.value.load(.Acquire) {
             break
         }
         let now = date.now()
@@ -843,7 +1171,7 @@ priv fn run_inbox_shard_loop(
         ready.clear()
         let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))
         if wait_res.is_err() {
-            if stop_flag.load(.Acquire) {
+            if stop_flag.value.load(.Acquire) {
                 break
             }
             continue
@@ -920,7 +1248,7 @@ priv fn run_inbox_shard_loop(
 priv fn spawn_inbox_workers(
     remaining: u64,
     specs: std.sync.Channel<InboxShardSpec>,
-    stop_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
     acceptor_fd: i32,
     inboxes: Vec<std.sync.Sink<i32>>,
     wakers: Vec<std.sys.Waker>,
@@ -936,7 +1264,7 @@ priv fn spawn_inbox_workers(
             }
         }
         let acc_res = try spawn_inbox_workers(remaining - 1, specs, stop_flag, acceptor_fd, inboxes, wakers)
-        stop_flag.store(true, .Release)
+        stop_flag.value.store(true, .Release)
         for wi in 0..wakers.len() {
             wakers[wi].wake()
         }
@@ -949,7 +1277,7 @@ priv fn run_acceptor_loop(
     listener_raw: i32,
     inboxes: Vec<std.sync.Sink<i32>>,
     wakers: Vec<std.sys.Waker>,
-    stop_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer {
@@ -972,13 +1300,13 @@ priv fn run_acceptor_loop(
     let rr: u64 = 0
 
     loop {
-        if stop_flag.load(.Acquire) {
+        if stop_flag.value.load(.Acquire) {
             break
         }
         if sig_opt is .Some(w) {
             match try std.sys.Signals.try_recv(w) {
                 .Ok(.Some(_)) => {
-                    stop_flag.store(true, .Release)
+                    stop_flag.value.store(true, .Release)
                     break
                 }
                 _ => {}
@@ -988,12 +1316,12 @@ priv fn run_acceptor_loop(
         match try std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000)) {
             .Ok(_) => {}
             .Err(_) => {
-                if stop_flag.load(.Acquire) {
+                if stop_flag.value.load(.Acquire) {
                     break
                 }
             }
         }
-        if stop_flag.load(.Acquire) {
+        if stop_flag.value.load(.Acquire) {
             break
         }
         // Drain all pending connections on the listening socket and distribute round-robin.
@@ -1024,7 +1352,7 @@ priv fn run_acceptor_loop(
         }
         let _ = std.os.into_raw(move listener_fd)
     }
-    stop_flag.store(true, .Release)
+    stop_flag.value.store(true, .Release)
     for wi in 0..wakers.len() {
         wakers[wi].wake()
     }
@@ -1045,27 +1373,38 @@ priv fn release_reuseport_spec(move spec: ReuseportShardSpec) needs { std.sys.Ne
 
 priv fn run_reuseport_shard(
     move spec: ReuseportShardSpec,
-    stop_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
+    http_cfg: http.Config,
+    max_conns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let ReuseportShardSpec { listener_raw, reactor, handler } = move spec
     let t = http.SocketTransport { listener: listener_raw }
+    let fallback_opt: Option<CrimsonHandler> = if std.os.linux() {
+        try_serve_crimson_uring(listener_raw, move handler, http_cfg, max_conns, stop_flag)
+    } else {
+        .Some(move handler)
+    }
+    let .Some(active_handler) = move fallback_opt else {
+        reactor.close_sockets(t)
+        return
+    }
     defer {
         reactor.close_sockets(t)
-        handler.release()
+        active_handler.release()
     }
     let date = http.DateCache.new()
     let wait_ms = std.sys.Clock.now() / 1_000_000
-    while !stop_flag.load(.Acquire) {
+    while !stop_flag.value.load(.Acquire) {
         if (try reactor.wait_capped(wait_ms, 50)).is_err() {
-            stop_flag.store(true, .Release)
+            stop_flag.value.store(true, .Release)
             break
         }
-        if stop_flag.load(.Acquire) {
+        if stop_flag.value.load(.Acquire) {
             break
         }
         let now = date.now()
-        if (try reactor.dispatch_with_sockets<CrimsonHandler>(t, mut handler, now)).is_err() {
-            stop_flag.store(true, .Release)
+        if (try reactor.dispatch_with_sockets<CrimsonHandler>(t, mut active_handler, now)).is_err() {
+            stop_flag.value.store(true, .Release)
             break
         }
         wait_ms = now.ms
@@ -1075,22 +1414,24 @@ priv fn run_reuseport_shard(
 priv fn spawn_reuseport_workers(
     remaining: u64,
     specs: std.sync.Channel<ReuseportShardSpec>,
-    stop_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
+    http_cfg: http.Config,
+    max_conns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if remaining == 0 {
         if specs.try_recv() is .Ok(spec) {
-            run_reuseport_shard(move spec, stop_flag)
+            run_reuseport_shard(move spec, stop_flag, http_cfg, max_conns)
         }
         return
     }
     scope {
         let job = fork {
             if specs.try_recv() is .Ok(spec) {
-                run_reuseport_shard(move spec, stop_flag)
+                run_reuseport_shard(move spec, stop_flag, http_cfg, max_conns)
             }
         }
-        spawn_reuseport_workers(remaining - 1, specs, stop_flag)
-        stop_flag.store(true, .Release)
+        spawn_reuseport_workers(remaining - 1, specs, stop_flag, http_cfg, max_conns)
+        stop_flag.value.store(true, .Release)
         job.join_ok()
     }
 }
@@ -1102,7 +1443,7 @@ priv fn run_http_listener_loop(
     srv_max_body: u64,
     srv_max_conns: u64,
     prebuilt: std.sync.Channel<CrimsonHandler>,
-    stop_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.CachePadded<std.sync.Atomic<bool>>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { crimson.core.Error } {
     let http_cfg = http.Config {
         max_body: srv_max_body
@@ -1165,7 +1506,7 @@ priv fn run_http_listener_loop(
         for i in 0..borrowed.len() {
             let h = prebuilt.recv() catch {
                 std.sync.ChannelClosed => {
-                    stop_flag.store(true, .Release)
+                    stop_flag.value.store(true, .Release)
                     break
                 }
             }
@@ -1197,12 +1538,12 @@ priv fn run_http_listener_loop(
                                 let _ = try std.sys.SignalWatcher.close(move watcher)
                             }
                             loop {
-                                if stop_flag.load(.Acquire) {
+                                if stop_flag.value.load(.Acquire) {
                                     break
                                 }
                                 match try std.sys.Signals.wait(watcher, .Some(50_000_000)) {
                                     .Ok(.Some(_)) => {
-                                        stop_flag.store(true, .Release)
+                                        stop_flag.value.store(true, .Release)
                                         break
                                     }
                                     _ => {}
@@ -1212,8 +1553,8 @@ priv fn run_http_listener_loop(
                         .Err(_) => {}
                     }
                 }
-                spawn_reuseport_workers(built - 1, specs, stop_flag)
-                stop_flag.store(true, .Release)
+                spawn_reuseport_workers(built - 1, specs, stop_flag, http_cfg, per_shard_conns)
+                stop_flag.value.store(true, .Release)
                 sig_task.join_ok()
             }
         }
@@ -1354,7 +1695,7 @@ pub fn run_http_server(
     let flushed_batches = std.sync.Shared.new_atomic<u64>(init_batches)
     let flushed_bytes = std.sync.Shared.new_atomic<u64>(init_bytes)
     let flush_errors = std.sync.Shared.new_atomic<u64>(0)
-    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let stop_flag = std.sync.CachePadded.new(std.sync.Atomic.new<bool>(false))
     let srv_port = options.port
     let srv_max_body = options.max_body_bytes
     let srv_max_conns = options.max_connections

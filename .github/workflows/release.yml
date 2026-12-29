@@ -24,18 +24,22 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: crimson-windows-x86_64.exe
+            native_artifact: crimson-windows-x86_64-native.exe
             turso_lib: turso_sqlite3.lib
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: crimson-linux-x86_64-gnu
+            native_artifact: crimson-linux-x86_64-gnu-native
             turso_lib: libturso_sqlite3.a
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: crimson-linux-arm64
+            native_artifact: crimson-linux-arm64-native
             turso_lib: libturso_sqlite3.a
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             artifact: crimson-linux-x86_64-musl
+            native_artifact: crimson-linux-x86_64-musl-native
             turso_lib: libturso_sqlite3.a
 
     steps:
@@ -104,14 +108,25 @@ jobs:
           blood lint
           blood test
 
-      - name: Build release binary (default bsqlite, max speed)
+      - name: Build release binary (portable, perf)
         run: blood build --release --opt 3 --lto full --strip-blame --target ${{ matrix.target }} -o dist/${{ matrix.artifact }}
 
-      - name: Upload Crimson binary artifact
+      - name: Build release binary (BLOOD_CPU=native, non-portable)
+        env:
+          BLOOD_CPU: native
+        run: blood build --release --opt 3 --lto full --strip-blame --target ${{ matrix.target }} -o dist/${{ matrix.native_artifact }}
+
+      - name: Upload Crimson portable binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
+
+      - name: Upload Crimson native binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.native_artifact }}
+          path: dist/${{ matrix.native_artifact }}
 
       - name: Upload minimal TursoDB staticlib artifact
         uses: actions/upload-artifact@v4

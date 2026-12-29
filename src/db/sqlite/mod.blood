@@ -25,6 +25,7 @@ priv fn build_multi_insert_sql(mut out: std.bytes.Bytes, rows: u64) {
     }
 }
 
+@inline
 priv fn signal_to_i64(s: crimson.core.SignalKind) -> i64 {
     match s {
         .Logs => 0
@@ -33,6 +34,7 @@ priv fn signal_to_i64(s: crimson.core.SignalKind) -> i64 {
     }
 }
 
+@inline
 priv fn compression_to_i64(c: crimson.db.Compression) -> i64 {
     match c {
         .None => 0
@@ -41,6 +43,7 @@ priv fn compression_to_i64(c: crimson.db.Compression) -> i64 {
     }
 }
 
+@inline
 priv fn day_to_i64(d: crimson.core.DayKey) -> i64 {
     d.to_epoch_days()
 }
@@ -148,6 +151,7 @@ pub fn SqliteDriver.journal_mode(mut d: SqliteDriver) -> str needs { std.sys.Fs 
     }
 }
 
+@inline
 priv fn push_batch_params_borrowed(mut params: Vec<bsqlite.OwnedVal>, b: crimson.db.TelemetryBatch) {
     params.push(bsqlite.OwnedVal.text(b.id.node_instance_id))
     params.push(bsqlite.OwnedVal.Int(b.id.batch_seq.value.to_i64()))
@@ -160,6 +164,7 @@ priv fn push_batch_params_borrowed(mut params: Vec<bsqlite.OwnedVal>, b: crimson
     params.push(bsqlite.OwnedVal.blob(b.trace_filter_bytes.view_of()))
 }
 
+@inline
 priv fn push_batch_params_owned(mut params: Vec<bsqlite.OwnedVal>, move b: crimson.db.TelemetryBatch) {
     let crimson.db.TelemetryBatch {
         id,

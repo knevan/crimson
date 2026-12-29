@@ -2,7 +2,7 @@
 
 **Single-binary observability, telemetry, uptime monitoring, and alerting engine.**
 
-No external database server, no JVM, no container stack, and no Turso Cloud / `libsql` / `sqld` dependency, just one self-contained executable written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) backed by pure-Blood **`bsqlite`** (SQLite 3, WAL) by default, with an optional native **TursoDB** (`tursodatabase/turso`, MVCC) driver isolated under [turso/](turso/). On Linux, it ships as a **6.14 MiB** static x86-64 musl binary (**5.33 MiB** ARM64) ingesting **787k spans/s** on GitHub Actions CI runners (see [benchmarks](docs/benchmark.md)).
+No external database server, no JVM, no container stack, and no Turso Cloud / `libsql` / `sqld` dependency, just one self-contained executable written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) backed by pure-Blood **`bsqlite`** (SQLite 3, WAL) by default, with an optional native **TursoDB** (`tursodatabase/turso`, MVCC) driver isolated under [turso/](turso/). On Linux (`--opt 3 --lto full`), it ships as a **6.39 MiB** x86-64 binary (**5.55 MiB** ARM64) ingesting up to **799k spans/s** on GitHub Actions CI runners (see [benchmarks](docs/benchmark.md)).
 
 [Releases](https://github.com/knevan/crimson/releases) · [Benchmarks](docs/benchmark.md) · [Limitations](docs/limitation.md)
 
@@ -22,14 +22,14 @@ No external database server, no JVM, no container stack, and no Turso Cloud / `l
 
 Download a prebuilt binary for your platform from [GitHub Releases](https://github.com/knevan/crimson/releases) (no compiler or external database required):
 
-| Platform | Binary |
-|---|---|
-| Windows x86-64 | `crimson-windows-x86_64.exe` |
-| Linux x86-64 (static musl) | `crimson-linux-x86_64-musl` |
-| Linux x86-64 (glibc) | `crimson-linux-x86_64-gnu` |
-| Linux ARM64 | `crimson-linux-arm64` |
+| Platform | Portable Binary | Native Binary (`BLOOD_CPU=native`) |
+|---|---|---|
+| Windows x86-64 | `crimson-windows-x86_64.exe` | `crimson-windows-x86_64-native.exe` |
+| Linux x86-64 (static musl) | `crimson-linux-x86_64-musl` | `crimson-linux-x86_64-musl-native` |
+| Linux x86-64 (glibc) | `crimson-linux-x86_64-gnu` | `crimson-linux-x86_64-gnu-native` |
+| Linux ARM64 | `crimson-linux-arm64` | `crimson-linux-arm64-native` |
 
-Checksums are published alongside each release in `SHA256SUMS.txt`.
+Checksums are published alongside each release in `SHA256SUMS.txt`. Use the **portable** binary unless you know your CPU matches the CI runner architecture (`*-native` binaries are built with `BLOOD_CPU=native` and are not guaranteed to run on older CPUs).
 
 Rename the binary to `crimson` (or `crimson.exe` on Windows) and start the live server (creates the SQLite database under `./data`):
 
@@ -84,7 +84,11 @@ blood pkg fetch
 2. Build the default `bsqlite` release binary:
 
 ```sh
+# Portable release build (max speed)
 blood build --release --opt 3 --lto full --strip-blame
+
+# Non-portable native build tuned for the current CPU
+BLOOD_CPU=native blood build --release --opt 3 --lto full --strip-blame
 ```
 
 3. Optional — cross-compile a static Linux x86-64 musl binary from Windows:
