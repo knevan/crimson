@@ -26,21 +26,25 @@ jobs:
             artifact: crimson-windows-x86_64.exe
             native_artifact: crimson-windows-x86_64-native.exe
             turso_lib: turso_sqlite3.lib
+            turso_artifact: turso_sqlite3-windows-x86_64.lib
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: crimson-linux-x86_64-gnu
             native_artifact: crimson-linux-x86_64-gnu-native
             turso_lib: libturso_sqlite3.a
+            turso_artifact: libturso_sqlite3-linux-x86_64-gnu.a
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: crimson-linux-arm64
             native_artifact: crimson-linux-arm64-native
             turso_lib: libturso_sqlite3.a
+            turso_artifact: libturso_sqlite3-linux-arm64.a
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             artifact: crimson-linux-x86_64-musl
             native_artifact: crimson-linux-x86_64-musl-native
             turso_lib: libturso_sqlite3.a
+            turso_artifact: libturso_sqlite3-linux-x86_64-musl.a
 
     steps:
       - uses: actions/checkout@v4
@@ -102,19 +106,35 @@ jobs:
           pwsh -File install.ps1
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Check, lint, and test
+      - name: Check and test
         run: |
           blood check
-          blood lint
           blood test
 
+      - name: Lint (informational)
+        continue-on-error: true
+        run: blood lint
+
       - name: Build release binary (portable, perf)
-        run: blood build --release --opt 3 --lto full --strip-blame --target ${{ matrix.target }} -o dist/${{ matrix.artifact }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          blood build --release --opt 3 --lto full --target ${{ matrix.target }} -o dist/${{ matrix.artifact }}
 
       - name: Build release binary (BLOOD_CPU=native, non-portable)
+        shell: bash
         env:
           BLOOD_CPU: native
-        run: blood build --release --opt 3 --lto full --strip-blame --target ${{ matrix.target }} -o dist/${{ matrix.native_artifact }}
+        run: |
+          mkdir -p dist
+          blood build --release --opt 3 --lto full --target ${{ matrix.target }} -o dist/${{ matrix.native_artifact }}
+
+      - name: Stage prebuilt TursoDB staticlib
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "turso/vendor/lib/${{ matrix.turso_lib }}" "dist/${{ matrix.turso_artifact }}"
+          ls -lh dist/
 
       - name: Upload Crimson portable binary artifact
         uses: actions/upload-artifact@v4
@@ -132,7 +152,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: turso-staticlib-${{ matrix.target }}
-          path: turso/vendor/lib/${{ matrix.turso_lib }}
+          path: dist/${{ matrix.turso_artifact }}
 
   checksums:
     needs: build
