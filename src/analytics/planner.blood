@@ -1,0 +1,105 @@
+namespace crimson.analytics
+
+/// Bounded LRU/TinyLFU query cache backed by Blood's `cache.Cache`.
+pub struct QueryCache {
+    pub inner: cache.Cache<str, Vec<u8>>
+}
+
+pub fn QueryCache.new(max_entries: u64, max_weight_bytes: u64, ttl_ns: u64) -> QueryCache fails { crimson.core.Error } {
+    let cfg = cache.Config {
+        max_entries: max_entries
+        max_weight: max_weight_bytes
+        ttl_ns: ttl_ns
+        tti_ns: 0
+        policy: .TinyLfu
+    }
+    let inner = cache.Cache.new<str, Vec<u8>>(cfg) catch {
+        e => fail crimson.core.Error.invalid_config("invalid QueryCache config: ${std.text.show(e)}")
+    }
+    QueryCache { inner: inner }
+}
+
+pub fn QueryCache.get(mut c: QueryCache, key: str, now_ns: u64) -> Option<Vec<u8>> {
+    c.inner.get_at(key, now_ns)
+}
+
+pub fn QueryCache.put(mut c: QueryCache, move key: str, move value: Vec<u8>, now_ns: u64) {
+    let weight = value.len()
+    let _ = c.inner.put_weighted_at(move key, move value, weight, now_ns)
+}
+
+/// Selects the exact subset of sorted UTC partition days intersecting `[start_day, end_day]`.
+pub fn select_partition_days(
+    sorted_days: [crimson.core.DayKey],
+    start_day: crimson.core.DayKey,
+    end_day: crimson.core.DayKey,
+) -> Vec<crimson.core.DayKey> fails { crimson.core.Error } {
+    if end_day.to_epoch_days() < start_day.to_epoch_days() {
+        fail crimson.core.Error.invalid_input("partition window end_day precedes start_day")
+    }
+    let lo = crimson.core.bisect_day_lower_bound(sorted_days, start_day)
+    let hi = crimson.core.bisect_day_upper_bound(sorted_days, end_day)
+    let out: Vec<crimson.core.DayKey> = []
+    for i in lo..hi {
+        out.push(sorted_days[i])
+    }
+    out
+}
+
+/// Pre-filters a `TelemetryBatch` using its compact rollup metadata and optional TraceId Bloom filter.
+pub fn batch_might_match(
+    rollup: crimson.db.BatchRollup,
+    trace_filter_bytes: [u8],
+    range: TimeRange,
+    min_severity: Option<crimson.core.Severity>,
+    trace_id: Option<crimson.core.TraceId>,
+) -> bool {
+    // Disjoint time windows skip immediately without decompressing payload.
+    if rollup.max_received_ns.raw < range.start.raw || rollup.min_received_ns.raw >= range.end.raw {
+        return false
+    }
+    if min_severity is .Some(want) {
+        if rollup.max_severity < want {
+            return false
+        }
+    }
+    if trace_id is .Some(tid) {
+        if !trace_filter_bytes.is_empty() {
+            let bloom = crimson.db.TraceBloom.from_bytes(trace_filter_bytes) catch {
+                crimson.core.Error { .. } => return true
+            }
+            if !bloom.may_contain(tid) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Intersects multiple Roaring64 posting lists to yield matching candidate `batch_seq` IDs.
+pub fn intersect_postings(bitmaps: [crimson.db.PostingBitmap]) -> crimson.db.PostingBitmap {
+    if bitmaps.is_empty() {
+        return crimson.db.PostingBitmap.new()
+    }
+    let acc = bitmaps[0].clone()
+    for i in 1..bitmaps.len() {
+        acc = crimson.db.PostingBitmap.intersect(acc, bitmaps[i])
+    }
+    acc
+}
+
+test "planner selects intersecting partitions and QueryCache respects TTL" {
+    let d1 = crimson.core.DayKey.from_ymd_strict(2026, 12, 26)?
+    let d2 = crimson.core.DayKey.from_ymd_strict(2026, 12, 27)?
+    let d3 = crimson.core.DayKey.from_ymd_strict(2026, 12, 28)?
+    let d4 = crimson.core.DayKey.from_ymd_strict(2026, 12, 29)?
+    let picked = select_partition_days([d1, d2, d3, d4], d2, d3)?
+    assert picked.len() == 2
+    assert picked[0] == d2
+    assert picked[1] == d3
+
+    let qc = QueryCache.new(16, 4096, 1000)?
+    qc.put("trace:1", [1u8, 2, 3], 100)
+    assert qc.get("trace:1", 500).is_some()
+    assert qc.get("trace:1", 2000).is_none()
+}

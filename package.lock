@@ -10,6 +10,15 @@ Lock {
       path: "pkg/bitmap"
     }
     LockedDep {
+      name: "cache"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:a8ead9064f36449b34ec52f16434dc241f526e5ad6dfcf52e7009abb70bfb1b7"
+      path: "pkg/cache"
+    }
+    LockedDep {
       name: "config"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -19,6 +28,15 @@ Lock {
       path: "pkg/config"
       deps: ["toml"]
       caps: [.Env, .Fs]
+    }
+    LockedDep {
+      name: "graph"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:49aa5e2d4081ba4946eca9bfcfef277e06add2889f23ba2ca19c2af9e5c43693"
+      path: "pkg/graph"
     }
     LockedDep {
       name: "grpc"

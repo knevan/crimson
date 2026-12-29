@@ -1,0 +1,149 @@
+namespace crimson.analytics
+
+/// Minimal span projection used by trace search, waterfall assembly, and critical path analysis.
+pub struct SpanRecord {
+    pub trace_id: crimson.core.TraceId
+    pub span_id: crimson.core.SpanId
+    pub parent_span_id: Option<crimson.core.SpanId>
+    pub service: str
+    pub environment: str
+    pub operation: str
+    pub start_ns: u64
+    pub end_ns: u64
+    pub is_error: bool
+    pub http_status: Option<u16>
+}
+
+pub fn SpanRecord.duration_ns(s: SpanRecord) -> u64 {
+    if s.end_ns >= s.start_ns { s.end_ns - s.start_ns } else { 0 }
+}
+
+/// Filter criteria for searching traces/spans across indexed partitions.
+pub struct TraceFilter {
+    pub trace_id: Option<crimson.core.TraceId>
+    pub service: Option<str>
+    pub environment: Option<str>
+    pub only_errors: bool
+    pub min_duration_ns: Option<u64>
+    pub max_duration_ns: Option<u64>
+    pub limit: u64
+}
+
+pub fn matches_span_filter(s: SpanRecord, filter: TraceFilter) -> bool {
+    if filter.trace_id is .Some(tid) {
+        if s.trace_id != tid { return false }
+    }
+    if filter.service is .Some(svc) {
+        if s.service != svc { return false }
+    }
+    if filter.environment is .Some(env) {
+        if s.environment != env { return false }
+    }
+    if filter.only_errors && !s.is_error {
+        return false
+    }
+    let dur = s.duration_ns()
+    if filter.min_duration_ns is .Some(lo) {
+        if dur < lo { return false }
+    }
+    if filter.max_duration_ns is .Some(hi) {
+        if dur > hi { return false }
+    }
+    true
+}
+
+/// Critical path result identifying blocking spans along a root span's duration.
+pub struct CriticalPathResult {
+    pub root_span_id: crimson.core.SpanId
+    pub span_ids: Vec<crimson.core.SpanId>
+    pub total_duration_ns: u64
+}
+
+/// Computes the critical path of a trace starting from the root span (or earliest span).
+/// At each step, walks to the child span overlapping the parent that contributes the
+/// latest end time (dominant blocking descendant), bounded against cycles.
+pub fn compute_critical_path(spans: [SpanRecord]) -> Option<CriticalPathResult> {
+    if spans.is_empty() {
+        return .None
+    }
+    let by_id = Map.new<u64, u64>()
+    let root_idx: u64 = 0
+    let found_root = false
+
+    for i in 0..spans.len() {
+        by_id.insert(spans[i].span_id.raw, i)
+        if !found_root && spans[i].parent_span_id.is_none() {
+            root_idx = i
+            found_root = true
+        } else if !found_root && spans[i].start_ns < spans[root_idx].start_ns {
+            root_idx = i
+        }
+    }
+
+    let path: Vec<crimson.core.SpanId> = []
+    let visited = Set.new<u64>()
+    let cur = root_idx
+    let root_id = spans[root_idx].span_id
+    let root_dur = spans[root_idx].duration_ns()
+
+    loop {
+        let cur_id = spans[cur].span_id.raw
+        if visited.contains(cur_id) {
+            break
+        }
+        let _ = visited.insert(cur_id)
+        path.push(spans[cur].span_id)
+
+        // Pick direct child with maximum end_ns (tie-break: longest duration).
+        let best_child: Option<u64> = .None
+        let best_end: u64 = 0
+        let best_dur: u64 = 0
+        for j in 0..spans.len() {
+            if spans[j].parent_span_id is .Some(pid) {
+                if pid.raw == cur_id && !visited.contains(spans[j].span_id.raw) {
+                    let end = spans[j].end_ns
+                    let dur = spans[j].duration_ns()
+                    if best_child.is_none() || end > best_end || (end == best_end && dur > best_dur) {
+                        best_child = .Some(j)
+                        best_end = end
+                        best_dur = dur
+                    }
+                }
+            }
+        }
+        match best_child {
+            .Some(next_idx) => { cur = next_idx }
+            .None => break
+        }
+    }
+
+    let _ = by_id
+    .Some(CriticalPathResult {
+        root_span_id: root_id
+        span_ids: path
+        total_duration_ns: root_dur
+    })
+}
+
+test "compute_critical_path selects dominant blocking child chain" {
+    let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+    let s1 = crimson.core.SpanId { raw: 1 }
+    let s2 = crimson.core.SpanId { raw: 2 }
+    let s3 = crimson.core.SpanId { raw: 3 }
+    let s4 = crimson.core.SpanId { raw: 4 }
+    let spans = [
+        SpanRecord { trace_id: tid, span_id: s1, parent_span_id: .None, service: "gw", environment: "prod", operation: "GET /", start_ns: 0, end_ns: 100, is_error: false, http_status: .Some(200) }
+        SpanRecord { trace_id: tid, span_id: s2, parent_span_id: .Some(s1), service: "auth", environment: "prod", operation: "verify", start_ns: 5, end_ns: 25, is_error: false, http_status: .None }
+        SpanRecord { trace_id: tid, span_id: s3, parent_span_id: .Some(s1), service: "orders", environment: "prod", operation: "list", start_ns: 25, end_ns: 95, is_error: false, http_status: .None }
+        SpanRecord { trace_id: tid, span_id: s4, parent_span_id: .Some(s3), service: "db", environment: "prod", operation: "SELECT", start_ns: 30, end_ns: 90, is_error: false, http_status: .None }
+    ]
+    let cp = compute_critical_path(spans)
+    assert cp.is_some()
+    if cp is .Some(res) {
+        assert res.total_duration_ns == 100
+        assert res.span_ids.len() == 3
+        assert res.span_ids[0] == s1
+        assert res.span_ids[1] == s3
+        assert res.span_ids[2] == s4
+    }
+}

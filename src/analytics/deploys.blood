@@ -1,0 +1,61 @@
+namespace crimson.analytics
+
+/// Pre-deploy vs post-deploy telemetry window snapshot for one service version transition.
+@derive(Copy, Eq)
+pub struct DeployWindow {
+    pub requests: u64
+    pub errors: u64
+    pub p95_latency_ns: u64
+}
+
+/// Regression assessment comparing the version before and after a detected deploy.
+@derive(Copy, Eq)
+pub struct DeployRegression {
+    pub error_rate_delta_bps: i64
+    pub p95_regression_pct: i64
+    pub is_regressed: bool
+}
+
+/// Detects error-rate or p95 latency regression after a deploy, guarded by `min_requests`.
+pub fn assess_deploy_regression(
+    before: DeployWindow,
+    after: DeployWindow,
+    min_requests: u64,
+    error_spike_bps: i64,
+    latency_spike_pct: i64,
+) -> DeployRegression {
+    if before.requests < min_requests || after.requests < min_requests {
+        return DeployRegression {
+            error_rate_delta_bps: 0
+            p95_regression_pct: 0
+            is_regressed: false
+        }
+    }
+    let before_bps = ((before.errors * 10000) / before.requests).to_i64()
+    let after_bps = ((after.errors * 10000) / after.requests).to_i64()
+    let err_delta = after_bps - before_bps
+
+    let lat_pct: i64 = if before.p95_latency_ns == 0 {
+        0
+    } else {
+        ((after.p95_latency_ns.to_i64() - before.p95_latency_ns.to_i64()) * 100) / before.p95_latency_ns.to_i64()
+    }
+
+    DeployRegression {
+        error_rate_delta_bps: err_delta
+        p95_regression_pct: lat_pct
+        is_regressed: err_delta >= error_spike_bps || lat_pct >= latency_spike_pct
+    }
+}
+
+test "assess_deploy_regression flags error/latency spikes and respects min_requests" {
+    let before = DeployWindow { requests: 1000, errors: 10, p95_latency_ns: 100_000_000 }
+    let after_bad = DeployWindow { requests: 1000, errors: 60, p95_latency_ns: 150_000_000 }
+    let reg = assess_deploy_regression(before, after_bad, 100, 200, 30)
+    assert reg.is_regressed
+    assert reg.error_rate_delta_bps == 500
+    assert reg.p95_regression_pct == 50
+
+    let too_few = DeployWindow { requests: 5, errors: 5, p95_latency_ns: 900_000_000 }
+    assert !assess_deploy_regression(before, too_few, 100, 200, 30).is_regressed
+}

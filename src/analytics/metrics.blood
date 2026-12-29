@@ -1,0 +1,86 @@
+namespace crimson.analytics
+
+/// Exemplar linking a metric sample back to a concrete distributed trace.
+@derive(Copy, Eq)
+pub struct MetricExemplar {
+    pub trace_id: crimson.core.TraceId
+    pub span_id: crimson.core.SpanId
+    pub value: f64
+    pub ts_ns: u64
+}
+
+/// One metric sample point used for cross-label aggregation.
+pub struct MetricSample {
+    pub name: str
+    pub labels: Vec<(str, str)>
+    pub value: f64
+    pub ts_ns: u64
+    pub exemplar: Option<MetricExemplar>
+}
+
+/// Supported cross-label aggregation functions.
+@derive(Copy, Eq)
+pub enum MetricAgg {
+    Sum
+    Avg
+    Min
+    Max
+    Count
+}
+
+/// Aggregates values across all matching metric samples.
+pub fn aggregate_samples(samples: [MetricSample], agg: MetricAgg) -> Option<f64> {
+    if samples.is_empty() {
+        return .None
+    }
+    let sum: f64 = 0.0
+    let min_v = samples[0].value
+    let max_v = samples[0].value
+    for i in 0..samples.len() {
+        let v = samples[i].value
+        sum += v
+        if v < min_v { min_v = v }
+        if v > max_v { max_v = v }
+    }
+    match agg {
+        .Sum => .Some(sum)
+        .Avg => .Some(sum / samples.len().to_f64())
+        .Min => .Some(min_v)
+        .Max => .Some(max_v)
+        .Count => .Some(samples.len().to_f64())
+    }
+}
+
+/// Restart-safe cumulative counter rate calculation (`units / second`).
+/// When `curr_val < prev_val` (process restart / counter reset), treats `curr_val`
+/// as the delta accumulated since reset instead of emitting a negative spike.
+pub fn counter_rate_per_sec(prev_val: f64, prev_ns: u64, curr_val: f64, curr_ns: u64) -> Option<f64> {
+    if curr_ns <= prev_ns {
+        return .None
+    }
+    let dt_sec = (curr_ns - prev_ns).to_f64() / 1_000_000_000.0
+    let delta = if curr_val >= prev_val {
+        curr_val - prev_val
+    } else {
+        curr_val
+    }
+    .Some(delta / dt_sec)
+}
+
+test "metric aggregation and restart-safe counter rate behave accurately" {
+    let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+    let samples = [
+        MetricSample { name: "http_reqs", labels: [("env", "prod")], value: 10.0, ts_ns: 100, exemplar: .Some(MetricExemplar { trace_id: tid, span_id: crimson.core.SpanId { raw: 1 }, value: 10.0, ts_ns: 100 }) }
+        MetricSample { name: "http_reqs", labels: [("env", "staging")], value: 20.0, ts_ns: 100, exemplar: .None }
+        MetricSample { name: "http_reqs", labels: [("env", "prod")], value: 30.0, ts_ns: 100, exemplar: .None }
+    ]
+    assert aggregate_samples(samples, .Sum) == .Some(60.0)
+    assert aggregate_samples(samples, .Avg) == .Some(20.0)
+    assert aggregate_samples(samples, .Min) == .Some(10.0)
+    assert aggregate_samples(samples, .Max) == .Some(30.0)
+
+    // Normal delta: 100 -> 150 over 5s = 10/s
+    assert counter_rate_per_sec(100.0, 0, 150.0, 5_000_000_000) == .Some(10.0)
+    // Restart reset: 500 -> 20 over 2s = 10/s (no negative rate!)
+    assert counter_rate_per_sec(500.0, 0, 20.0, 2_000_000_000) == .Some(10.0)
+}

@@ -1,0 +1,67 @@
+namespace crimson.analytics
+
+/// Log record projection evaluated during structured and full-text search.
+pub struct LogRecord {
+    pub batch_seq: u64
+    pub ts_ns: u64
+    pub service: str
+    pub severity: crimson.core.Severity
+    pub trace_id: Option<crimson.core.TraceId>
+    pub body: str
+}
+
+/// Filter criteria for structured and rare-text log search.
+pub struct LogFilter {
+    pub service: Option<str>
+    pub min_severity: Option<crimson.core.Severity>
+    pub contains_text: Option<str>
+    pub candidate_batches: Option<crimson.db.PostingBitmap>
+    pub limit: u64
+}
+
+/// Searches logs using optional Roaring64 inverted-index candidate pre-filtering.
+pub fn search_logs(logs: [LogRecord], filter: LogFilter) -> Vec<LogRecord> {
+    let out: Vec<LogRecord> = []
+    for i in 0..logs.len() {
+        if filter.limit > 0 && out.len() >= filter.limit {
+            break
+        }
+        let rec = logs[i].clone()
+        if filter.candidate_batches is .Some(bm) {
+            if !bm.contains(rec.batch_seq) {
+                continue
+            }
+        }
+        if filter.service is .Some(svc) {
+            if rec.service != svc { continue }
+        }
+        if filter.min_severity is .Some(min_sev) {
+            if rec.severity < min_sev { continue }
+        }
+        if filter.contains_text is .Some(needle) {
+            if !needle.is_empty() && !rec.body.contains(needle) {
+                continue
+            }
+        }
+        out.push(rec)
+    }
+    out
+}
+
+test "search_logs accelerates filtering via Roaring64 inverted-index candidates" {
+    let bm = crimson.db.PostingBitmap.new()
+    bm.insert(2)
+    let logs = [
+        LogRecord { batch_seq: 1, ts_ns: 10, service: "api", severity: .Error, trace_id: .None, body: "rare_needle hit" }
+        LogRecord { batch_seq: 2, ts_ns: 20, service: "api", severity: .Error, trace_id: .None, body: "rare_needle hit" }
+    ]
+    let found = search_logs(logs, LogFilter {
+        service: .Some("api")
+        min_severity: .Some(.Warn)
+        contains_text: .Some("rare_needle")
+        candidate_batches: .Some(bm)
+        limit: 10
+    })
+    assert found.len() == 1
+    assert found[0].batch_seq == 2
+}

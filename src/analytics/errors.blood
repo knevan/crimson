@@ -1,0 +1,176 @@
+namespace crimson.analytics
+
+/// Durable lifecycle state for an error group.
+@derive(Copy, Eq)
+pub enum ErrorLifecycle {
+    New
+    Open
+    Resolved
+    Regressed
+    Ignored
+}
+
+/// Canonical error event ingested into the grouper and root-cause correlator.
+pub struct ErrorEvent {
+    pub trace_id: crimson.core.TraceId
+    pub span_id: crimson.core.SpanId
+    pub parent_span_id: Option<crimson.core.SpanId>
+    pub service: str
+    pub error_code: str
+    pub message: str
+    pub custom_fingerprint: Option<str>
+    pub ts_ns: u64
+}
+
+/// Grouped error aggregate with cascading root-cause propagation list.
+pub struct ErrorGroup {
+    pub fingerprint: str
+    pub service: str
+    pub error_code: str
+    pub lifecycle: ErrorLifecycle
+    pub first_seen_ns: u64
+    pub last_seen_ns: u64
+    pub count: u64
+    pub sample_trace_id: crimson.core.TraceId
+    pub propagated_to: Vec<str>
+}
+
+/// Computes a stable SHA-256 fingerprint for an error event.
+/// Honors `crimson.fingerprint` (`custom_fingerprint`) override when supplied.
+pub fn compute_error_fingerprint(ev: ErrorEvent) -> str {
+    if ev.custom_fingerprint is .Some(override_fp) {
+        if !override_fp.trim().is_empty() {
+            return override_fp.trim().clone()
+        }
+    }
+    let normalized = tokenize_log_template(ev.message)
+    let seed = "${ev.service}|${ev.error_code}|${normalized}"
+    let digest = std.crypto.sha256(seed)
+    std.enc.hex_str(digest)[0..16].clone()
+}
+
+/// Transitions an error group lifecycle cleanly on a new occurrence or operator action.
+pub fn ErrorGroup.record_occurrence(mut g: ErrorGroup, ts_ns: u64, trace_id: crimson.core.TraceId) {
+    g.count += 1
+    if ts_ns < g.first_seen_ns { g.first_seen_ns = ts_ns }
+    if ts_ns > g.last_seen_ns { g.last_seen_ns = ts_ns }
+    g.sample_trace_id = trace_id
+    match g.lifecycle {
+        .Resolved => { g.lifecycle = .Regressed }
+        .New => { g.lifecycle = .Open }
+        _ => {}
+    }
+}
+
+/// Collapses cascading errors within the same trace into the root-cause error event
+/// and records downstream services in `propagated_to`.
+pub fn correlate_trace_errors(events: [ErrorEvent]) -> Vec<ErrorGroup> {
+    let by_trace = Map.new<u64, Vec<u64>>()
+    for i in 0..events.len() {
+        let key = events[i].trace_id.hi ^ events[i].trace_id.lo
+        let idxs = by_trace.lookup(key) ?? []
+        idxs.push(i)
+        by_trace.insert(key, idxs)
+    }
+
+    let groups = Map.new<str, ErrorGroup>()
+    let order: Vec<str> = []
+
+    by_trace.for_each() { _tkey, idxs =>
+        if idxs.is_empty() { return }
+        // Root cause is the deepest error span (or earliest ts_ns on ties): prefer one with no child error.
+        let root_pos = idxs[0]
+        for a in 0..idxs.len() {
+            let cand_idx = idxs[a]
+            if events[cand_idx].ts_ns < events[root_pos].ts_ns {
+                root_pos = cand_idx
+            }
+        }
+        // If another error span is referenced as a parent, prefer the child leaf (originating fault).
+        for a in 0..idxs.len() {
+            let cand = events[idxs[a]].clone()
+            let has_child_error = false
+            for b in 0..idxs.len() {
+                if events[idxs[b]].parent_span_id == .Some(cand.span_id) {
+                    has_child_error = true
+                    break
+                }
+            }
+            if !has_child_error {
+                root_pos = idxs[a]
+                break
+            }
+        }
+
+        let root_ev = events[root_pos].clone()
+        let fp = compute_error_fingerprint(root_ev)
+        let grp = match groups.get_view(fp) {
+            .Some(existing) => {
+                let copy = existing.to_owned()
+                copy.record_occurrence(root_ev.ts_ns, root_ev.trace_id)
+                copy
+            }
+            .None => {
+                order.push(fp.clone())
+                ErrorGroup {
+                    fingerprint: fp.clone()
+                    service: root_ev.service.clone()
+                    error_code: root_ev.error_code.clone()
+                    lifecycle: .New
+                    first_seen_ns: root_ev.ts_ns
+                    last_seen_ns: root_ev.ts_ns
+                    count: 1
+                    sample_trace_id: root_ev.trace_id
+                    propagated_to: []
+                }
+            }
+        }
+        for a in 0..idxs.len() {
+            let svc = events[idxs[a]].service.clone()
+            if svc != root_ev.service && !grp.propagated_to.contains(svc) {
+                grp.propagated_to.push(svc)
+            }
+        }
+        groups.insert(fp, grp)
+    }
+
+    let out: Vec<ErrorGroup> = []
+    for i in 0..order.len() {
+        if groups.get_view(order[i]) is .Some(g) {
+            out.push(g.to_owned())
+        }
+    }
+    out
+}
+
+test "error fingerprinting normalizes variables and correlates root-cause across services" {
+    let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+    let e1 = ErrorEvent {
+        trace_id: tid, span_id: crimson.core.SpanId { raw: 1 }, parent_span_id: .None
+        service: "gateway", error_code: "502", message: "upstream failed request 1001"
+        custom_fingerprint: .None, ts_ns: 20
+    }
+    let e2 = ErrorEvent {
+        trace_id: tid, span_id: crimson.core.SpanId { raw: 2 }, parent_span_id: .Some(crimson.core.SpanId { raw: 1 })
+        service: "payments", error_code: "DB_TIMEOUT", message: "timeout for order 42"
+        custom_fingerprint: .None, ts_ns: 10
+    }
+    let e2_same = ErrorEvent {
+        trace_id: tid, span_id: crimson.core.SpanId { raw: 2 }, parent_span_id: .Some(crimson.core.SpanId { raw: 1 })
+        service: "payments", error_code: "DB_TIMEOUT", message: "timeout for order 999"
+        custom_fingerprint: .None, ts_ns: 15
+    }
+    assert compute_error_fingerprint(e2) == compute_error_fingerprint(e2_same)
+
+    let groups = correlate_trace_errors([e1, e2])
+    assert groups.len() == 1
+    assert groups[0].service == "payments"
+    assert groups[0].propagated_to.len() == 1
+    assert groups[0].propagated_to[0] == "gateway"
+
+    // Regressed lifecycle after resolution.
+    let grp = groups[0].clone()
+    grp.lifecycle = .Resolved
+    grp.record_occurrence(99, tid)
+    assert grp.lifecycle == .Regressed
+}

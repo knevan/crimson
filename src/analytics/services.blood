@@ -1,0 +1,168 @@
+namespace crimson.analytics
+
+/// Aggregated service catalog RED summary built directly from compact batch rollups.
+pub struct ServiceSummary {
+    pub service: str
+    pub environments: Vec<str>
+    pub newest_version: str
+    pub counts: crimson.db.RedCounts
+}
+
+/// Directed edge metadata in the dynamic Service Dependency Graph.
+@derive(Copy, Eq)
+pub struct ServiceEdge {
+    pub call_count: u64
+    pub error_count: u64
+    pub total_duration_ns: u64
+    pub max_duration_ns: u64
+}
+
+/// Dynamic service-to-service dependency graph backed by Blood's `graph.DiGraph`.
+pub struct ServiceMap {
+    pub graph: graph.DiGraph<str, ServiceEdge>
+    pub node_ids: Map<str, graph.NodeId>
+}
+
+pub fn ServiceMap.new() -> ServiceMap {
+    ServiceMap {
+        graph: graph.DiGraph.new<str, ServiceEdge>()
+        node_ids: Map.new<str, graph.NodeId>()
+    }
+}
+
+priv fn ensure_node(mut m: ServiceMap, service: str) -> graph.NodeId fails { crimson.core.Error } {
+    if m.node_ids.lookup(service) is .Some(id) {
+        return id
+    }
+    let nid = m.graph.add_node(service.clone()) catch {
+        e => fail crimson.core.Error.capacity_exceeded("failed to add service node: ${std.text.show(e)}")
+    }
+    m.node_ids.insert(service.clone(), nid)
+    nid
+}
+
+/// Records one cross-service call observation (`caller -> callee`) in the dependency graph.
+pub fn ServiceMap.record_call(
+    mut m: ServiceMap,
+    caller: str,
+    callee: str,
+    duration_ns: u64,
+    is_error: bool,
+) fails { crimson.core.Error } {
+    let from = ensure_node(mut m, caller)?
+    let to = ensure_node(mut m, callee)?
+    let err_inc: u64 = if is_error { 1 } else { 0 }
+
+    match m.graph.find_edge(from, to) {
+        .Some(eid) => {
+            let prev = match m.graph.edge_weight(eid) {
+                .Some(w) => w.to_owned()
+                .None => ServiceEdge { call_count: 0, error_count: 0, total_duration_ns: 0, max_duration_ns: 0 }
+            }
+            let updated = ServiceEdge {
+                call_count: prev.call_count + 1
+                error_count: prev.error_count + err_inc
+                total_duration_ns: prev.total_duration_ns + duration_ns
+                max_duration_ns: std.num.max(prev.max_duration_ns, duration_ns)
+            }
+            let _ = m.graph.set_edge_weight(eid, updated) catch {
+                e => fail crimson.core.Error.storage("failed to update service edge: ${std.text.show(e)}")
+            }
+        }
+        .None => {
+            let edge = ServiceEdge {
+                call_count: 1
+                error_count: err_inc
+                total_duration_ns: duration_ns
+                max_duration_ns: duration_ns
+            }
+            let _ = m.graph.add_edge(from, to, edge) catch {
+                e => fail crimson.core.Error.capacity_exceeded("failed to add service edge: ${std.text.show(e)}")
+            }
+        }
+    }
+}
+
+/// Computes the service catalog RED overview purely from compact `BatchRollup` notes.
+pub fn summarize_services(rollups: [crimson.db.BatchRollup]) -> Vec<ServiceSummary> {
+    let by_svc = Map.new<str, ServiceSummary>()
+    let order: Vec<str> = []
+
+    for i in 0..rollups.len() {
+        let r = rollups[i].clone()
+        for j in 0..r.red.len() {
+            let entry = r.red[j].clone()
+            match by_svc.get_view(entry.service) {
+                .Some(existing) => {
+                    let s = existing.to_owned()
+                    s.counts = crimson.db.RedCounts.merge(s.counts, entry.counts)
+                    if !s.environments.contains(entry.environment) {
+                        s.environments.push(entry.environment)
+                    }
+                    if !entry.version.is_empty() {
+                        s.newest_version = entry.version
+                    }
+                    by_svc.insert(entry.service, s)
+                }
+                .None => {
+                    order.push(entry.service.clone())
+                    by_svc.insert(entry.service.clone(), ServiceSummary {
+                        service: entry.service
+                        environments: [entry.environment]
+                        newest_version: entry.version
+                        counts: entry.counts
+                    })
+                }
+            }
+        }
+    }
+
+    let out: Vec<ServiceSummary> = []
+    for i in 0..order.len() {
+        if by_svc.get_view(order[i]) is .Some(v) {
+            out.push(v.to_owned())
+        }
+    }
+    out
+}
+
+test "ServiceMap tracks edges and summarize_services merges rollups" {
+    let smap = ServiceMap.new()
+    smap.record_call("gateway", "orders", 50_000, false)?
+    smap.record_call("gateway", "orders", 90_000, true)?
+    assert smap.graph.node_count() == 2
+    assert smap.graph.edge_count() == 1
+
+    let r1 = crimson.db.BatchRollup {
+        min_received_ns: crimson.core.TimestampNs { raw: 0 }
+        max_received_ns: crimson.core.TimestampNs { raw: 100 }
+        max_severity: .Error
+        max_span_duration_ns: 90_000
+        red: [
+            crimson.db.ServiceRollup {
+                service: "gateway", environment: "prod", version: "v1.0"
+                counts: crimson.db.RedCounts { requests: 10, errors: 1, total_duration_ns: 100, max_duration_ns: 20 }
+            }
+        ]
+        latency_kll_bytes: []
+    }
+    let r2 = crimson.db.BatchRollup {
+        min_received_ns: crimson.core.TimestampNs { raw: 100 }
+        max_received_ns: crimson.core.TimestampNs { raw: 200 }
+        max_severity: .Info
+        max_span_duration_ns: 30_000
+        red: [
+            crimson.db.ServiceRollup {
+                service: "gateway", environment: "staging", version: "v1.1"
+                counts: crimson.db.RedCounts { requests: 5, errors: 0, total_duration_ns: 50, max_duration_ns: 30 }
+            }
+        ]
+        latency_kll_bytes: []
+    }
+    let summary = summarize_services([r1, r2])
+    assert summary.len() == 1
+    assert summary[0].counts.requests == 15
+    assert summary[0].counts.errors == 1
+    assert summary[0].environments.len() == 2
+    assert summary[0].newest_version == "v1.1"
+}

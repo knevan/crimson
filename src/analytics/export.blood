@@ -1,0 +1,53 @@
+namespace crimson.analytics
+
+/// Output format for streaming telemetry exports.
+@derive(Copy, Eq)
+pub enum ExportFormat {
+    Ndjson
+    OtlpJson
+}
+
+/// Appends one span record as a single NDJSON line into reusable `out` buffer.
+pub fn encode_span_ndjson(s: SpanRecord, mut out: std.bytes.Bytes) {
+    out.push_str("{\"trace_id\":\"")
+    out.push_str(s.trace_id.to_hex())
+    out.push_str("\",\"span_id\":\"")
+    out.push_str(s.span_id.to_hex())
+    out.push_str("\",\"service\":")
+    std.json.push_str_with(mut out, s.service, std.json.PutStrOptions {})
+    out.push_str(",\"environment\":")
+    std.json.push_str_with(mut out, s.environment, std.json.PutStrOptions {})
+    out.push_str(",\"operation\":")
+    std.json.push_str_with(mut out, s.operation, std.json.PutStrOptions {})
+    out.push_str(",\"duration_ns\":")
+    out.push_u64(s.duration_ns())
+    out.push_str(",\"error\":")
+    out.push_str(if s.is_error { "true" } else { "false" })
+    out.push_str("}\n")
+}
+
+/// Exports a slice of spans in NDJSON format filtered by `range`.
+pub fn export_spans_ndjson(spans: [SpanRecord], range: TimeRange) -> str fails { crimson.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.start_ns >= range.start.raw && s.start_ns < range.end.raw {
+            encode_span_ndjson(s, mut out)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail crimson.core.Error.storage("invalid UTF-8 generated in NDJSON export")
+    }
+}
+
+test "export_spans_ndjson filters by TimeRange and formats valid lines" {
+    let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+    let spans = [
+        SpanRecord { trace_id: tid, span_id: crimson.core.SpanId { raw: 1 }, parent_span_id: .None, service: "api", environment: "prod", operation: "GET /a", start_ns: 100, end_ns: 150, is_error: false, http_status: .Some(200) }
+        SpanRecord { trace_id: tid, span_id: crimson.core.SpanId { raw: 2 }, parent_span_id: .None, service: "api", environment: "prod", operation: "GET /b", start_ns: 500, end_ns: 550, is_error: true, http_status: .Some(500) }
+    ]
+    let range = TimeRange.new(crimson.core.TimestampNs { raw: 0 }, crimson.core.TimestampNs { raw: 200 })?
+    let ndjson = export_spans_ndjson(spans, range)?
+    assert ndjson.contains("GET /a")
+    assert !ndjson.contains("GET /b")
+}
