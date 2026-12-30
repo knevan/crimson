@@ -97,14 +97,16 @@ pub fn compress_adaptive_fast(input: [u8], mut scratch: CodecScratch) -> Encoded
     }
 }
 
-/// Decompresses a stored batch payload enforcing a strict `max_out` cap against corrupt frames.
-pub fn decompress_payload(
+/// Decompresses a stored batch payload straight into `scratch.work_buf`, returning the valid
+/// byte length without allocating an intermediate copy. Enforces `max_out` and `raw_len` checks.
+/// For `.None`, returns `0` and callers borrow `data` directly (zero copy).
+pub fn decompress_payload_into(
     compression: Compression,
     data: [u8],
     raw_len: u64,
     max_out: u64,
     mut scratch: CodecScratch,
-) -> Vec<u8> fails { crimson.core.Error } {
+) -> u64 fails { crimson.core.Error } {
     if raw_len > max_out {
         fail crimson.core.Error.capacity_exceeded("payload raw_len exceeds configured decompression cap")
     }
@@ -113,7 +115,7 @@ pub fn decompress_payload(
             if data.len() > max_out {
                 fail crimson.core.Error.capacity_exceeded("raw payload exceeds max_out cap")
             }
-            data.to_vec()
+            0
         }
         .Zstd => {
             scratch.work_buf.clear()
@@ -128,7 +130,7 @@ pub fn decompress_payload(
             if written != raw_len {
                 fail crimson.core.Error.storage("zstd payload length mismatch against rollup raw_len")
             }
-            scratch.work_buf[0..written].to_vec()
+            written
         }
         .Deflate => {
             scratch.work_buf.clear()
@@ -148,9 +150,27 @@ pub fn decompress_payload(
             if written != raw_len {
                 fail crimson.core.Error.storage("deflate payload length mismatch against rollup raw_len")
             }
-            scratch.work_buf[0..written].to_vec()
+            written
         }
     }
+}
+
+/// Decompresses a stored batch payload enforcing a strict `max_out` cap against corrupt frames.
+pub fn decompress_payload(
+    compression: Compression,
+    data: [u8],
+    raw_len: u64,
+    max_out: u64,
+    mut scratch: CodecScratch,
+) -> Vec<u8> fails { crimson.core.Error } {
+    if compression is .None {
+        if raw_len > max_out || data.len() > max_out {
+            fail crimson.core.Error.capacity_exceeded("raw payload exceeds max_out cap")
+        }
+        return data.to_vec()
+    }
+    let written = decompress_payload_into(compression, data, raw_len, max_out, mut scratch)?
+    scratch.work_buf[0..written].to_vec()
 }
 
 /// Per-batch 128-bit TraceId Bloom filter wrapper backed by `sketch.Bloom`.

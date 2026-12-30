@@ -108,11 +108,14 @@ pub fn zero_secret_range(mut buf: [u8], start: u64, end: u64) -> u64 {
     changed
 }
 
+// Digit trigger bit (0x10) only matches valid payment-card leading IIN digits ('2'..'6'):
+// '0', '1', '7', '8', and '9' can never start a card number (rejected by try_redact_card_at),
+// so excluding them skips timestamps/traceIds/spanIds entirely inside the SIMD loop.
 priv const SWIZZLE_LO_TBL: [u8; 32] = [
-    0x15, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
-    0x10, 0x14, 0x06, 0x00, 0x00, 0x03, 0x00, 0x08,
-    0x15, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
-    0x10, 0x14, 0x06, 0x00, 0x00, 0x03, 0x00, 0x08,
+    0x05, 0x00, 0x10, 0x10, 0x10, 0x10, 0x10, 0x00,
+    0x00, 0x04, 0x06, 0x00, 0x00, 0x03, 0x00, 0x08,
+    0x05, 0x00, 0x10, 0x10, 0x10, 0x10, 0x10, 0x00,
+    0x00, 0x04, 0x06, 0x00, 0x00, 0x03, 0x00, 0x08,
 ]
 
 priv const SWIZZLE_HI_TBL_DIGITS: [u8; 32] = [
@@ -682,7 +685,7 @@ priv fn handle_trigger(
             return try_redact_jwt_at_j(mut buf, range_start, range_end, pos, mut stats)
         }
         pos + 1
-    } else if is_digit(b) {
+    } else if b >= 50 && b <= 54 {
         if config.redact_cards {
             return try_redact_card_at(mut buf, range_start, range_end, pos, mut stats)
         }
@@ -829,7 +832,7 @@ pub fn redact_in_place_range(
 
     while i < n {
         let b = buf[i]
-        if b == 58 || b == 61 || b == 64 || b == 95 || b == 45 || b == 32 || b == 73 || b == 74 || (include_digits && is_digit(b)) {
+        if b == 58 || b == 61 || b == 64 || b == 95 || b == 45 || b == 32 || b == 73 || b == 74 || (include_digits && b >= 50 && b <= 54) {
             i = handle_trigger(mut buf, range_start, n, i, config, custom_view, mut stats)
         } else {
             i += 1

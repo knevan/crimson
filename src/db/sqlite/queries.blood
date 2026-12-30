@@ -272,27 +272,42 @@ priv fn decode_batch_rows(
             .None => 0
         }
         let raw_len = cell_u64(rows, i, 5)
-        let decoded: Vec<u8> = match rows.cell(i, 6) {
+        let comp = i64_to_compression(comp_i)
+        let text = match rows.cell(i, 6) {
             .Some(c) => match c.as_blob() {
-                .Some(blob) => crimson.db.decompress_payload(
-                    i64_to_compression(comp_i),
-                    blob,
-                    raw_len,
-                    max_out,
-                    mut scratch,
-                ) catch {
-                    crimson.core.Error { .. } => continue
+                .Some(blob) => {
+                    if comp is .None {
+                        if raw_len > max_out || blob.len() > max_out {
+                            continue
+                        }
+                        if !needle.is_empty() && !bytes_contains(blob, needle.view_of()) {
+                            continue
+                        }
+                        std.text.from_utf8_slice(blob) catch {
+                            std.Malformed { .. } => "[binary:${std.text.show(blob.len())}B]"
+                        }
+                    } else {
+                        let written = crimson.db.decompress_payload_into(
+                            comp,
+                            blob,
+                            raw_len,
+                            max_out,
+                            mut scratch,
+                        ) catch {
+                            crimson.core.Error { .. } => continue
+                        }
+                        let view = scratch.work_buf[0..written]
+                        if !needle.is_empty() && !bytes_contains(view, needle.view_of()) {
+                            continue
+                        }
+                        std.text.from_utf8_slice(view) catch {
+                            std.Malformed { .. } => "[binary:${std.text.show(written)}B]"
+                        }
+                    }
                 }
-                .None => []
+                .None => ""
             }
-            .None => []
-        }
-        // Check substring on raw decompressed bytes before allocating a UTF-8 String.
-        if !needle.is_empty() && !bytes_contains(decoded.view_of(), needle.view_of()) {
-            continue
-        }
-        let text = std.text.from_utf8_slice(decoded.view_of()) catch {
-            std.Malformed { .. } => "[binary:${std.text.show(decoded.len())}B]"
+            .None => ""
         }
         if !text_filter.is_empty() && !text.contains(text_filter) {
             continue

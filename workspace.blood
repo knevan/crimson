@@ -1,6 +1,6 @@
 Workspace {
     members: [".", "turso"]
     grants: [
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
