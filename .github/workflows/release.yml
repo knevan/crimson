@@ -148,6 +148,11 @@ jobs:
             echo "Skipping crimson-turso binary build (requires workspace.blood and turso/src/main.blood)."
           fi
 
+      - name: Configure musl libunwind wrapper for crimson-turso
+        if: steps.turso-bin.outputs.enabled == 'true' && matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: bash .github/scripts/setup-musl-cc.sh
+
       - name: Build Crimson TursoDB binary (portable, perf)
         if: steps.turso-bin.outputs.enabled == 'true'
         shell: bash
@@ -163,6 +168,17 @@ jobs:
         run: |
           mkdir -p dist
           blood build crimson.turso.main --release --opt 3 --lto full --target ${{ matrix.target }} -o dist/${{ matrix.turso_native_bin }}
+
+      - name: Verify built binaries
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          for bin in "dist/${{ matrix.artifact }}" "dist/${{ matrix.turso_bin }}"; do
+            if [ -f "$bin" ]; then
+              file "$bin"
+              "$bin" --version
+            fi
+          done
 
       - name: Stage prebuilt TursoDB staticlib
         shell: bash

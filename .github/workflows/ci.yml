@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in sync with .github/workflows/release.yml
+  # tursodatabase/turso v0.9.0-pre.11 (SQLite compatibility 3.50.4)
+  TURSO_REV: 55b18a5feb8ee8a016b682a5dbb813a4309fc2b1
+
+jobs:
+  check-and-test:
+    name: Check & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux linker tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld
+
+      - name: Restore cached TursoDB staticlib (opt-level=3, lto=fat)
+        id: turso-cache
+        uses: actions/cache@v4
+        with:
+          path: turso/vendor/lib/libturso_sqlite3.a
+          key: turso-x86_64-unknown-linux-gnu-${{ env.TURSO_REV }}-opt3-lto
+
+      - name: Install Rust stable toolchain (cache miss only)
+        if: steps.turso-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Build embedded TursoDB staticlib (opt-level=3, lto=fat)
+        if: steps.turso-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+          CARGO_PROFILE_RELEASE_LTO: "fat"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+        run: |
+          git init /tmp/turso-src
+          git -C /tmp/turso-src remote add origin https://github.com/tursodatabase/turso.git
+          git -C /tmp/turso-src fetch --depth 1 origin "${{ env.TURSO_REV }}"
+          git -C /tmp/turso-src checkout --detach FETCH_HEAD
+          cargo build \
+            --manifest-path /tmp/turso-src/Cargo.toml \
+            -p turso_sqlite3 --release --lib --target x86_64-unknown-linux-gnu
+          mkdir -p turso/vendor/lib
+          cp "/tmp/turso-src/target/x86_64-unknown-linux-gnu/release/libturso_sqlite3.a" "turso/vendor/lib/libturso_sqlite3.a"
+          ls -lh "turso/vendor/lib/libturso_sqlite3.a"
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          blood check
+          blood test
+
+      - name: Lint (informational)
+        continue-on-error: true
+        run: blood lint
+
+  musl-smoke:
+    name: Musl Link Smoke (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install Linux linker tools (lld, musl-tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld musl-tools
+
+      - name: Restore cached TursoDB staticlib (opt-level=3, lto=fat)
+        id: turso-cache
+        uses: actions/cache@v4
+        with:
+          path: turso/vendor/lib/libturso_sqlite3.a
+          key: turso-x86_64-unknown-linux-musl-${{ env.TURSO_REV }}-opt3-lto
+
+      - name: Build embedded TursoDB staticlib (opt-level=3, lto=fat)
+        if: steps.turso-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+          CARGO_PROFILE_RELEASE_LTO: "fat"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+        run: |
+          git init /tmp/turso-src
+          git -C /tmp/turso-src remote add origin https://github.com/tursodatabase/turso.git
+          git -C /tmp/turso-src fetch --depth 1 origin "${{ env.TURSO_REV }}"
+          git -C /tmp/turso-src checkout --detach FETCH_HEAD
+          cargo build \
+            --manifest-path /tmp/turso-src/Cargo.toml \
+            -p turso_sqlite3 --release --lib --target x86_64-unknown-linux-musl
+          mkdir -p turso/vendor/lib
+          cp "/tmp/turso-src/target/x86_64-unknown-linux-musl/release/libturso_sqlite3.a" "turso/vendor/lib/libturso_sqlite3.a"
+          ls -lh "turso/vendor/lib/libturso_sqlite3.a"
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build Crimson musl smoke binary (--dev)
+        shell: bash
+        run: |
+          mkdir -p /tmp/crimson-smoke
+          blood build --dev --target x86_64-unknown-linux-musl -o /tmp/crimson-smoke/crimson-musl
+          file /tmp/crimson-smoke/crimson-musl
+          /tmp/crimson-smoke/crimson-musl --version
+
+      - name: Check for crimson-turso binary target
+        id: turso-bin
+        shell: bash
+        run: |
+          if [ -f "workspace.blood" ] && [ -f "turso/src/main.blood" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure musl libunwind wrapper for crimson-turso
+        if: steps.turso-bin.outputs.enabled == 'true'
+        shell: bash
+        run: bash .github/scripts/setup-musl-cc.sh
+
+      - name: Build Crimson TursoDB musl smoke binary (--release --opt 1 --lto full)
+        if: steps.turso-bin.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          blood build crimson.turso.main --release --opt 1 --lto full --target x86_64-unknown-linux-musl -o /tmp/crimson-smoke/crimson-turso-musl
+          file /tmp/crimson-smoke/crimson-turso-musl
+          /tmp/crimson-smoke/crimson-turso-musl --version

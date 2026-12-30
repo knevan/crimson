@@ -115,7 +115,7 @@ blood build --release --opt 3 --lto full --target x86_64-unknown-linux-musl -o c
    ```sh
    mkdir -p turso/vendor/lib
    # Example (Linux x86-64 glibc):
-   curl -fsSL https://github.com/knevan/crimson/releases/download/v0.1.0/libturso_sqlite3-linux-x86_64-gnu.a \
+   curl -fsSL https://github.com/knevan/crimson/releases/download/v0.2.0/libturso_sqlite3-linux-x86_64-gnu.a \
      -o turso/vendor/lib/libturso_sqlite3.a
    ```
 
@@ -158,7 +158,7 @@ blood bench   # Kernel benchmarks
 
 ## Honest Limitations
 
-Crimson is early-stage (`0.1.0`) software built on a pre-alpha language toolchain (`blood 0.0.26`). Notable current limitations:
+Crimson is early-stage (`0.2.0`) software built on a pre-alpha language toolchain (`blood 0.0.26`). Notable current limitations:
 
 - **Single-process MVCC file lock:** TursoDB MVCC allows concurrent multi-connection read/write *within one process*, but a second OS process opening the same `.db-log` file fails with `SQLITE_CANTOPEN` (`rc=14`).
 - **Pre-production toolchain & crypto warning:** Blood `0.0.26` marks `std.crypto`, `std.hash`, and TLS packages as unaudited and pre-1.0.
