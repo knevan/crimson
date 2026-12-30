@@ -48,13 +48,14 @@ Grounded in Blood's official guides (`blood guide perf`, `ownership`, `bytes`, `
   - `std.Vec.get`, `Map.get`, and `std.json.Value.get` **clone** on hit. Use `v[i]`, `get_view`, or `std.buf.get` (borrows, traps `bounds_check`). In generic code where `.clone()` through `get_view` hits `view_escapes`, use `Vec.get_cloned(i)`.
   - `match move` on implicitly recursive enums deep-clones tails (`O(N^2)` pop); use `Box<T>` (`.take()`) or a `Vec` index arena instead.
   - Use `provide { std.mem.Arena } { ... }` for short-lived scratch allocations (slices cannot escape the block).
-  - Reuse buffers across iterations: `v.clear()` / `v.truncate(0)` preserve capacity; pre-size with `Vec.with_capacity<T>(n)`, `Bytes.with_capacity(n)`, `v.reserve(spare)`.
+  - Reuse buffers across iterations: `v.clear()` / `v.truncate(0)` preserve capacity; pre-size with `Vec.with_capacity<T>(n)`, `Bytes.with_capacity(n)`, `v.reserve(spare)`. (`Map`/`Set` `with_capacity` and `reserve` trap at `>= std.Map.MAX_LOAD`, `0xE000_0000`.)
   - Move big buffers instead of cloning. Avoid `Vec.remove(0)` in loops (O(n) shift); use `std.VecDeque.pop_front`, a cursor, or `for x in move v`.
   - Swap in place with `std.mem.take`, `std.mem.replace`, `Vec.replace`, `Vec.take`.
 - Data layout:
   - Use `@derive(std.SoA)` to store struct fields in separate contiguous `Vec`s for cache-friendly hot loops.
   - `@derive(Eq, Ord)` compares enum tags first.
   - Pad cross-thread atomics with `@align(128)` or `std.sync.CachePadded<T>` to avoid false sharing.
+  - On `dev` (`v0.0.29`+): `std.mem.offset_of<T: ?Discard>("field")` inspects struct field byte offsets (runtime and `const`), and `std.BTreeMap` supports `linear` values (`V: ?Discard`, `into_values`).
 
 ## 4. Bytes, Slices, Text & I/O
 
