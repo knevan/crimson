@@ -24,7 +24,7 @@ Grounded in Blood's official guides (`blood guide perf`, `ownership`, `bytes`, `
 - `blood profile` checks stdout across runs/baselines; add `--no-checksum` if output varies.
 - In code: `std.perf.now_ns()` (returns `0` on Wasm; use `std.sys.Clock.Live` on WASI), per-thread `std.perf.heap_allocs()`, `heap_bytes()`, `buffer_copies()`. Prevent DCE with `x.black_box()`.
 - Benchmarks: `blood bench [-k SUBSTR] [--samples N] [--hw] [--save TAG] [--compare REF]`.
-  - Functions must be `pub fn bench_*(mut b: std.perf.Bencher) -> u64` with no `needs`, `fails`, `requires`, or type params (any matched benchmark declaring `needs` exits `1` / `unsupported_service_needs` before running).
+  - Functions must be `pub fn bench_*(mut b: std.perf.Bencher) -> u64` with no `needs`, `fails`, `requires`, or type params (any matched benchmark declaring `needs` exits `1` / `unsupported_service_needs` before running; wrong-signature `bench_*` taking `Bencher` are reported in `skipped` or `invalid_signature` when none are valid).
   - Warm up first, then verify `heap_allocs()` and `buffer_copies()` stay flat in hot paths (per worker in parallel code).
 
 ## 2. Hard Resource Budgets & Arithmetic
@@ -38,7 +38,7 @@ Grounded in Blood's official guides (`blood guide perf`, `ownership`, `bytes`, `
 
 ## 3. Zero-RC Ownership & Memory Efficiency
 
-- 64-bit `buf<T>` (`Vec`) is 24B `{ ptr, len, cap }`; `Box<T>` is 8B; `str` is 24B (`<= 23B` inline SSO, free to clone).
+- 64-bit `buf<T>` (`Vec`) is 24B `{ ptr, len, cap }`; `Box<T>` is 8B (supports `linear` values via `<T: ?Discard>` and `Box.into_inner`); `str` is 24B (`<= 23B` inline SSO, free to clone).
 - No hidden reference counts or CoW (only `Shared<T>`, `Channel<T>`/`Sink<T>`, and `std.sys.Waker` use atomics).
 - Follow the **clone ladder**:
   1. Borrow: `view`, `v[i]`, `get_view`, `get_view_str`, `view_of` / `view_of_mut`, `std.text.split_views`.
@@ -91,8 +91,9 @@ Grounded in Blood's official guides (`blood guide perf`, `ownership`, `bytes`, `
   - Use `Channel.new(cap)` with explicit bound for backpressure, and `WaitFlag` when signaling without an fd.
 - Build flags & env vars:
   - `--opt 3`, `--lto thin` (Linux target needs `ld.lld`), or two-step PGO (`--pgo generate`, merge `.profraw` with a matching host `llvm-profdata` — not shipped; use `xcrun llvm-profdata` for Apple Clang and `BLOOD_LLVM_BIN` for `blood profile --profdata` — then `--pgo use=merged.profdata`). Re-profile after changes.
+  - On `wasm32`, use `--wasm-stack-size BYTES` (default `1 MiB`, multiple of `16`, `16..=4294901760`) to size the shadow stack on `blood build`.
   - `BLOOD_CPU=native` when building for the local machine (`generic` / `none` for portable binaries, or a Clang CPU name like `apple-m4`; default is `x86-64-v3` on x86-64, `apple-m1` on Apple Silicon).
-  - `BLOOD_THREADS` (`1..=4096`) controls `PoolTasks` width (up to `Tasks.carrier_limit()`); `BLOOD_JOBS` controls compiler workers; `BLOOD_OBJ_CACHE=0` disables the object cache.
+  - `BLOOD_THREADS` (`1..=4096`) sets the `PoolTasks` `Tasks.width()` dynamic target (up to `Tasks.carrier_limit()`) and disables CPU-hog loans on Linux/macOS (sleep loans for unannounced blocking calls still apply; Windows currently skips both; Linux PSI memory pressure suppresses CPU-hog loans). `BLOOD_JOBS` controls compiler workers; `BLOOD_OBJ_CACHE=0` disables the object cache.
 
 ## 6. Review Checklist
 

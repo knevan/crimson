@@ -2,10 +2,13 @@ namespace crimson.db.sqlite
 
 priv const INSERT_BATCH_PREFIX: str = "INSERT OR IGNORE INTO telemetry_batches (node_instance_id, batch_seq, day_key, signal, schema_version, compression, raw_len, payload, trace_filter) VALUES "
 priv const INSERT_ROLLUP_PREFIX: str = "INSERT OR IGNORE INTO batch_rollups (node_instance_id, batch_seq, day_key, min_received_ns, max_received_ns, max_severity, max_span_duration_ns, red_json, latency_kll) VALUES "
+priv const INSERT_TRACE_PREFIX: str = "INSERT OR IGNORE INTO trace_index (day_key, trace_id, node_instance_id, batch_seq) VALUES "
+priv const INSERT_TOKEN_PREFIX: str = "INSERT OR REPLACE INTO token_index (day_key, index_kind, token, roaring_bitmap) VALUES "
 priv const COLS_PER_BATCH: u64 = 9
+priv const COLS_PER_TRACE: u64 = 4
 priv const MAX_MULTI_INSERT_ROWS: u64 = 64
 
-priv fn build_multi_insert_sql_with_prefix(mut out: std.bytes.Bytes, prefix: str, rows: u64) {
+priv fn build_multi_insert_sql_cols(mut out: std.bytes.Bytes, prefix: str, rows: u64, cols: u64) {
     out.clear()
     out.push_str(prefix)
     let param_idx: u64 = 1
@@ -14,7 +17,7 @@ priv fn build_multi_insert_sql_with_prefix(mut out: std.bytes.Bytes, prefix: str
             out.push_byte(44u8)
         }
         out.push_byte(40u8)
-        for c in 0..COLS_PER_BATCH {
+        for c in 0..cols {
             if c > 0 {
                 out.push_byte(44u8)
             }
@@ -23,6 +26,42 @@ priv fn build_multi_insert_sql_with_prefix(mut out: std.bytes.Bytes, prefix: str
             param_idx += 1
         }
         out.push_byte(41u8)
+    }
+}
+
+priv fn build_multi_insert_sql_with_prefix(mut out: std.bytes.Bytes, prefix: str, rows: u64) {
+    build_multi_insert_sql_cols(mut out, prefix, rows, COLS_PER_BATCH)
+}
+
+priv fn build_token_select_sql(mut out: std.bytes.Bytes, count: u64) {
+    out.clear()
+    out.push_str("SELECT token, roaring_bitmap FROM token_index WHERE day_key = ?1 AND index_kind = 0 AND token IN (")
+    for i in 0..count {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(63u8)
+        out.push_u64(i + 2)
+    }
+    out.push_byte(41u8)
+}
+
+priv fn build_token_upsert_sql(mut out: std.bytes.Bytes, count: u64) {
+    out.clear()
+    out.push_str(INSERT_TOKEN_PREFIX)
+    let p: u64 = 1
+    for i in 0..count {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        out.push_str("(?")
+        out.push_u64(p)
+        out.push_str(",0,?")
+        out.push_u64(p + 1)
+        out.push_str(",?")
+        out.push_u64(p + 2)
+        out.push_byte(41u8)
+        p += 3
     }
 }
 
@@ -165,8 +204,14 @@ priv linear struct BsqliteHandle {
     db: bsqlite.Database
     insert_sql_full: str
     rollup_sql_full: str
+    trace_sql_full: str
     sql_scratch: std.bytes.Bytes
     params_scratch: Vec<bsqlite.OwnedVal>
+    rollup_params_scratch: Vec<bsqlite.OwnedVal>
+    trace_sql_scratch: std.bytes.Bytes
+    trace_params_scratch: Vec<bsqlite.OwnedVal>
+    token_sql_scratch: std.bytes.Bytes
+    token_params_scratch: Vec<bsqlite.OwnedVal>
     batch_scratch: Vec<crimson.db.TelemetryBatch>
 }
 
@@ -243,18 +288,39 @@ priv fn bsqlite_open_ro(path: str) -> u64 needs { std.sys.Fs } fails { crimson.c
     let db = bsqlite.Database.open(path) catch {
         e => fail bsqlite_err("bsqlite open_ro failed for '${path}'", e)
     }
+    // Bound per-connection page cache to 2 MiB on read-only handles (web/mcp/cli).
+    let _ = try db.exec("PRAGMA cache_size = -2000")
     let h = BsqliteHandle {
         db: move db
         insert_sql_full: ""
         rollup_sql_full: ""
+        trace_sql_full: ""
         sql_scratch: std.bytes.Bytes.new()
         params_scratch: Vec.new<bsqlite.OwnedVal>()
+        rollup_params_scratch: Vec.new<bsqlite.OwnedVal>()
+        trace_sql_scratch: std.bytes.Bytes.new()
+        trace_params_scratch: Vec.new<bsqlite.OwnedVal>()
+        token_sql_scratch: std.bytes.Bytes.new()
+        token_params_scratch: Vec.new<bsqlite.OwnedVal>()
         batch_scratch: Vec.new<crimson.db.TelemetryBatch>()
     }
     match std.hot.try_box_new<BsqliteHandle>(move h) {
         .Ok(raw) => raw
         .Err(back) => {
-            let BsqliteHandle { db: d, insert_sql_full: _, rollup_sql_full: _, sql_scratch: _, params_scratch: _, batch_scratch: _ } = move back
+            let BsqliteHandle {
+                db: d,
+                insert_sql_full: _,
+                rollup_sql_full: _,
+                trace_sql_full: _,
+                sql_scratch: _,
+                params_scratch: _,
+                rollup_params_scratch: _,
+                trace_sql_scratch: _,
+                trace_params_scratch: _,
+                token_sql_scratch: _,
+                token_params_scratch: _,
+                batch_scratch: _,
+            } = move back
             bsqlite.Database.close(move d)
             fail crimson.core.Error.storage("failed to allocate bsqlite handle slot")
         }
@@ -273,8 +339,10 @@ priv fn bsqlite_open_rw(path: str, busy_timeout_ms: u64) -> u64 needs { std.sys.
             db.set_busy_timeout(std.time.millis(busy_timeout_ms.to_i64()))
         }
         // Best-effort WAL mode for better read/write concurrency across processes.
+        // Keep default 4 KiB pages (16 KiB inflated small-batch WAL/DB size +63% in A/B bench),
+        // full default durability (`synchronous` untouched), and bound page cache to 2 MiB.
         let _ = try db.exec("PRAGMA journal_mode = WAL")
-        let _ = try db.exec("PRAGMA cache_size = -4000")
+        let _ = try db.exec("PRAGMA cache_size = -2000")
 
         let migrations = crimson.db.schema_migrations()
         for i in 0..migrations.len() {
@@ -310,18 +378,47 @@ priv fn bsqlite_open_rw(path: str, busy_timeout_ms: u64) -> u64 needs { std.sys.
         }
     }
 
+    let trace_buf = std.bytes.Bytes.with_capacity(INSERT_TRACE_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 18)
+    build_multi_insert_sql_cols(mut trace_buf, INSERT_TRACE_PREFIX, MAX_MULTI_INSERT_ROWS, COLS_PER_TRACE)
+    let trace_sql_full = match try trace_buf.to_str() {
+        .Ok(s) => s
+        .Err(_) => {
+            bsqlite.Database.close(move db)
+            fail crimson.core.Error.storage("failed to build multi-row trace_index SQL")
+        }
+    }
+
     let h = BsqliteHandle {
         db: move db
         insert_sql_full: insert_sql_full
         rollup_sql_full: rollup_sql_full
+        trace_sql_full: trace_sql_full
         sql_scratch: std.bytes.Bytes.with_capacity(INSERT_ROLLUP_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 36)
         params_scratch: Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
+        rollup_params_scratch: Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
+        trace_sql_scratch: std.bytes.Bytes.with_capacity(INSERT_TRACE_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 18)
+        trace_params_scratch: Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_TRACE)
+        token_sql_scratch: std.bytes.Bytes.with_capacity(INSERT_TOKEN_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 16)
+        token_params_scratch: Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * 3)
         batch_scratch: Vec.with_capacity<crimson.db.TelemetryBatch>(MAX_MULTI_INSERT_ROWS)
     }
     match std.hot.try_box_new<BsqliteHandle>(move h) {
         .Ok(raw) => raw
         .Err(back) => {
-            let BsqliteHandle { db: d, insert_sql_full: _, rollup_sql_full: _, sql_scratch: _, params_scratch: _, batch_scratch: _ } = move back
+            let BsqliteHandle {
+                db: d,
+                insert_sql_full: _,
+                rollup_sql_full: _,
+                trace_sql_full: _,
+                sql_scratch: _,
+                params_scratch: _,
+                rollup_params_scratch: _,
+                trace_sql_scratch: _,
+                trace_params_scratch: _,
+                token_sql_scratch: _,
+                token_params_scratch: _,
+                batch_scratch: _,
+            } = move back
             bsqlite.Database.close(move d)
             fail crimson.core.Error.storage("failed to allocate bsqlite handle slot")
         }
@@ -337,8 +434,14 @@ priv fn bsqlite_close_handle(handle: u64) needs { std.sys.Fs } {
             db,
             insert_sql_full: _,
             rollup_sql_full: _,
+            trace_sql_full: _,
             sql_scratch: _,
             params_scratch: _,
+            rollup_params_scratch: _,
+            trace_sql_scratch: _,
+            trace_params_scratch: _,
+            token_sql_scratch: _,
+            token_params_scratch: _,
             batch_scratch: _,
         } = move h
         bsqlite.Database.close(move db)
@@ -352,11 +455,11 @@ priv fn bsqlite_write_borrowed(
     if batches.is_empty() {
         return crimson.db.WriteOutcome { inserted: 0, deduplicated: 0 }
     }
-    let full_sql = d.insert_sql_full.clone()
-    let full_rollup_sql = d.rollup_sql_full.clone()
+    let full_sql = std.mem.take(mut d.insert_sql_full)
+    let full_rollup_sql = std.mem.take(mut d.rollup_sql_full)
     let sql_buf = std.mem.take(mut d.sql_scratch)
     let params = std.mem.take(mut d.params_scratch)
-    let rollup_params = Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
+    let rollup_params = std.mem.take(mut d.rollup_params_scratch)
     let inserted: u64 = 0
     let deduplicated: u64 = 0
     let total = batches.len()
@@ -402,8 +505,12 @@ priv fn bsqlite_write_borrowed(
         }?
     }
     params.clear()
+    rollup_params.clear()
+    d.insert_sql_full = move full_sql
+    d.rollup_sql_full = move full_rollup_sql
     d.sql_scratch = move sql_buf
     d.params_scratch = move params
+    d.rollup_params_scratch = move rollup_params
     match res {
         .Ok(outcome) => outcome
         .Err(e) => fail bsqlite_err("bsqlite transaction failed", e)
@@ -421,11 +528,16 @@ priv fn bsqlite_write_atomic(
     let warm = std.mem.take(mut d.batch_scratch)
     let drained = std.mem.replace(mut batches, move warm)
     let drained_idx = std.mem.take(mut indices)
-    let full_sql = d.insert_sql_full.clone()
-    let full_rollup_sql = d.rollup_sql_full.clone()
+    let full_sql = std.mem.take(mut d.insert_sql_full)
+    let full_rollup_sql = std.mem.take(mut d.rollup_sql_full)
+    let full_trace_sql = std.mem.take(mut d.trace_sql_full)
     let sql_buf = std.mem.take(mut d.sql_scratch)
     let params = std.mem.take(mut d.params_scratch)
-    let rollup_params = Vec.with_capacity<bsqlite.OwnedVal>(MAX_MULTI_INSERT_ROWS * COLS_PER_BATCH)
+    let rollup_params = std.mem.take(mut d.rollup_params_scratch)
+    let t_sql = std.mem.take(mut d.trace_sql_scratch)
+    let t_params = std.mem.take(mut d.trace_params_scratch)
+    let tok_sql = std.mem.take(mut d.token_sql_scratch)
+    let tok_params = std.mem.take(mut d.token_params_scratch)
     let inserted: u64 = 0
     let deduplicated: u64 = 0
 
@@ -468,10 +580,10 @@ priv fn bsqlite_write_atomic(
                 rollup_params.clear()
             }
 
-            // Persist trace_index and grouped Roaring64 token_index inside the same transaction.
-            let token_posts = Map.new<str, (i64, crimson.db.PostingBitmap)>()
-            let t_params = Vec.with_capacity<bsqlite.OwnedVal>(64 * 4)
-            let t_sql = std.bytes.Bytes.with_capacity(512)
+            // Persist trace_index (64-row chunks) and day-grouped batched Roaring64 token_index
+            // inside the same atomic transaction (`STR-03`).
+            let day_keys: Vec<i64> = []
+            let day_maps: Vec<Map<str, crimson.db.PostingBitmap>> = []
             for idx_i in 0..drained_idx.len() {
                 let entry = drained_idx[idx_i]
                 let dk = entry.day.to_epoch_days()
@@ -481,94 +593,130 @@ priv fn bsqlite_write_atomic(
                     let toff: u64 = 0
                     while toff < ttotal {
                         let trem = ttotal - toff
-                        let tchunk = if trem > 64u64 { 64u64 } else { trem }
-                        t_sql.clear()
-                        t_sql.push_str("INSERT OR IGNORE INTO trace_index (day_key, trace_id, node_instance_id, batch_seq) VALUES ")
+                        let tchunk = if trem > MAX_MULTI_INSERT_ROWS { MAX_MULTI_INSERT_ROWS } else { trem }
                         t_params.clear()
                         for j in 0..tchunk {
-                            if j > 0 { t_sql.push_byte(44u8) }
-                            let base = j * 4 + 1
-                            t_sql.push_str("(?")
-                            t_sql.push_u64(base)
-                            t_sql.push_str(",?")
-                            t_sql.push_u64(base + 1)
-                            t_sql.push_str(",?")
-                            t_sql.push_u64(base + 2)
-                            t_sql.push_str(",?")
-                            t_sql.push_u64(base + 3)
-                            t_sql.push_byte(41u8)
                             t_params.push(bsqlite.OwnedVal.Int(dk))
                             t_params.push(bsqlite.OwnedVal.Blob(entry.trace_ids[toff + j].to_bytes()))
                             t_params.push(bsqlite.OwnedVal.text(entry.node_instance_id))
                             t_params.push(bsqlite.OwnedVal.Int(seq_i64))
                         }
-                        let tsql = t_sql.to_str() catch {
-                            std.Malformed { .. } => fail bsqlite.Error.Usage
+                        if tchunk == MAX_MULTI_INSERT_ROWS {
+                            let _ = tx.exec_params(full_trace_sql, t_params.view_of())?
+                        } else {
+                            build_multi_insert_sql_cols(mut t_sql, INSERT_TRACE_PREFIX, tchunk, COLS_PER_TRACE)
+                            let tsql = t_sql.to_str() catch {
+                                std.Malformed { .. } => fail bsqlite.Error.Usage
+                            }
+                            let _ = tx.exec_params(tsql, t_params.view_of())?
                         }
-                        let _ = tx.exec_params(tsql, t_params.view_of())?
                         toff += tchunk
                     }
                 }
-                for ti in 0..entry.tokens.len() {
-                    let tok = entry.tokens[ti]
-                    let key = "${std.text.show(dk)}:${tok}"
-                    match token_posts.get_view(key) {
-                        .Some(existing) => {
-                            let bm = existing.1.clone()
-                            bm.insert(entry.batch_seq)
-                            token_posts.insert(key, (dk, bm))
-                        }
-                        .None => {
-                            let bm = crimson.db.PostingBitmap.new()
-                            bm.insert(entry.batch_seq)
-                            token_posts.insert(key, (dk, bm))
+                if !entry.tokens.is_empty() {
+                    let found_day = day_keys.len()
+                    for di in 0..day_keys.len() {
+                        if day_keys[di] == dk {
+                            found_day = di
+                            break
                         }
                     }
+                    if found_day == day_keys.len() {
+                        day_keys.push(dk)
+                        day_maps.push(Map.new<str, crimson.db.PostingBitmap>())
+                    }
+                    let dmap = std.mem.replace(mut day_maps[found_day], Map.new<str, crimson.db.PostingBitmap>())
+                    for ti in 0..entry.tokens.len() {
+                        let tok = entry.tokens[ti].clone()
+                        match dmap.remove(tok) {
+                            .Some(bm) => {
+                                bm.insert(entry.batch_seq)
+                                dmap.insert(tok, move bm)
+                            }
+                            .None => {
+                                let bm = crimson.db.PostingBitmap.new()
+                                bm.insert(entry.batch_seq)
+                                dmap.insert(tok, move bm)
+                            }
+                        }
+                    }
+                    day_maps[found_day] = move dmap
                 }
             }
-            if !token_posts.is_empty() {
-                let keys = token_posts.keys_view()
-                for ki in 0..keys.len() {
-                    let k = keys[ki]
-                    let .Some(colon) = (try k.find(":")).ok() else { continue }
-                    let tok = k[(colon + 1)..k.len()]
-                    let .Some(pair) = token_posts.get_cloned(k) else { continue }
-                    let dk = pair.0
-                    let bm = pair.1
-                    let qparams: Vec<bsqlite.OwnedVal> = [
-                        bsqlite.OwnedVal.Int(dk)
-                        bsqlite.OwnedVal.text(tok)
-                    ]
-                    if (try tx.query_params(
-                        "SELECT roaring_bitmap FROM token_index WHERE day_key = ?1 AND index_kind = 0 AND token = ?2",
-                        qparams.view_of(),
-                    )) is .Ok(erows) {
-                        if erows.cell(0, 0) is .Some(c) {
-                            if c.as_blob() is .Some(eblob) {
-                                if (try crimson.db.PostingBitmap.decode(eblob)) is .Ok(ebm) {
-                                    bm = crimson.db.PostingBitmap.union_with(bm, ebm)
+            for di in 0..day_keys.len() {
+                let dk = day_keys[di]
+                let dmap = std.mem.replace(mut day_maps[di], Map.new<str, crimson.db.PostingBitmap>())
+                let keys = dmap.keys_view().to_vec()
+                let total_toks = keys.len()
+                let koff: u64 = 0
+                while koff < total_toks {
+                    let krem = total_toks - koff
+                    let kchunk = if krem > MAX_MULTI_INSERT_ROWS { MAX_MULTI_INSERT_ROWS } else { krem }
+                    build_token_select_sql(mut tok_sql, kchunk)
+                    tok_params.clear()
+                    tok_params.push(bsqlite.OwnedVal.Int(dk))
+                    for j in 0..kchunk {
+                        tok_params.push(bsqlite.OwnedVal.text(keys[koff + j]))
+                    }
+                    let qsql = tok_sql.to_str() catch {
+                        std.Malformed { .. } => fail bsqlite.Error.Usage
+                    }
+                    let existing = Map.new<str, crimson.db.PostingBitmap>()
+                    if (try tx.query_params(qsql, tok_params.view_of())) is .Ok(erows) {
+                        for ri in 0..erows.len() {
+                            if erows.cell(ri, 0) is .Some(tc) {
+                                if tc.as_str() is .Some(tstr) {
+                                    if erows.cell(ri, 1) is .Some(bc) {
+                                        if bc.as_blob() is .Some(eblob) {
+                                            if (try crimson.db.PostingBitmap.decode(eblob)) is .Ok(ebm) {
+                                                existing.insert(tstr.clone(), move ebm)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    let encoded = bm.encode()
-                    let uparams: Vec<bsqlite.OwnedVal> = [
-                        bsqlite.OwnedVal.Int(dk)
-                        bsqlite.OwnedVal.text(tok)
-                        bsqlite.OwnedVal.Blob(move encoded)
-                    ]
-                    let _ = tx.exec_params(
-                        "INSERT OR REPLACE INTO token_index (day_key, index_kind, token, roaring_bitmap) VALUES (?1, 0, ?2, ?3)",
-                        uparams.view_of(),
-                    )?
+                    build_token_upsert_sql(mut tok_sql, kchunk)
+                    tok_params.clear()
+                    for j in 0..kchunk {
+                        let tok = keys[koff + j]
+                        let bm = match dmap.remove(tok) {
+                            .Some(local_bm) => local_bm
+                            .None => crimson.db.PostingBitmap.new()
+                        }
+                        if existing.remove(tok) is .Some(ebm) {
+                            bm = crimson.db.PostingBitmap.union_with(bm, ebm)
+                        }
+                        let encoded = bm.encode()
+                        tok_params.push(bsqlite.OwnedVal.Int(dk))
+                        tok_params.push(bsqlite.OwnedVal.text(tok))
+                        tok_params.push(bsqlite.OwnedVal.Blob(move encoded))
+                    }
+                    let usql = tok_sql.to_str() catch {
+                        std.Malformed { .. } => fail bsqlite.Error.Usage
+                    }
+                    let _ = tx.exec_params(usql, tok_params.view_of())?
+                    koff += kchunk
                 }
             }
             crimson.db.WriteOutcome { inserted: inserted, deduplicated: deduplicated }
         }?
     }
     params.clear()
+    rollup_params.clear()
+    t_params.clear()
+    tok_params.clear()
+    d.insert_sql_full = move full_sql
+    d.rollup_sql_full = move full_rollup_sql
+    d.trace_sql_full = move full_trace_sql
     d.sql_scratch = move sql_buf
     d.params_scratch = move params
+    d.rollup_params_scratch = move rollup_params
+    d.trace_sql_scratch = move t_sql
+    d.trace_params_scratch = move t_params
+    d.token_sql_scratch = move tok_sql
+    d.token_params_scratch = move tok_params
     d.batch_scratch = Vec.with_capacity<crimson.db.TelemetryBatch>(MAX_MULTI_INSERT_ROWS)
     match res {
         .Ok(outcome) => outcome

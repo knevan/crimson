@@ -509,6 +509,65 @@ priv fn try_query_live_api(h: CrimsonHandler, path: str, query_str: str) -> Opti
     .Some(body)
 }
 
+priv fn handle_one_query(
+    move req: LiveQueryRequest,
+    mut db: crimson.db.sqlite.SqliteDriver,
+    mut qcache: crimson.analytics.QueryCache,
+    db_epoch: u64,
+) needs { std.sys.Fs, std.sys.Clock, crimson.db.DbBackend } {
+    let LiveQueryRequest { path, params, reply } = move req
+    let now_ns = std.sys.Clock.now()
+    let cache_key = "${std.text.show(db_epoch)}|${path}|${params.text}|${params.service}|${params.trace_id}|${std.text.show(params.limit)}"
+    if qcache.get(cache_key, now_ns) is .Some(hit_bytes) {
+        if (try std.text.from_utf8_slice(hit_bytes.view_of())) is .Ok(hit_str) {
+            let _ = reply.try_send(move hit_str)
+            std.sync.Sink.release(move reply)
+            return
+        }
+    }
+    let res = try {
+        if path == "/api/logs" {
+            query_logs_json(mut db, params)?
+        } else if path == "/loki/api/v1/query" || path == "/loki/api/v1/query_range" {
+            query_loki_streams_json(mut db, params)?
+        } else if path == "/api/v1/query_range" {
+            query_prom_matrix_json(mut db, params)?
+        } else if path == "/api/v1/labels" {
+            query_prom_labels_json()
+        } else if path == "/api/v1/status/buildinfo" {
+            query_prom_buildinfo_json()
+        } else if path == "/ready" {
+            "{\"ready\":true}"
+        } else if path == "/api/spans" {
+            query_spans_json(mut db, params)?
+        } else if path.starts_with("/api/traces/") {
+            let tid = path[12..path.len()].clone()
+            query_spans_json(mut db, LiveQueryParams { text: params.text, service: params.service, trace_id: tid, sql: "", limit: params.limit })?
+        } else if path == "/api/metrics" {
+            query_metrics_json(mut db, params)?
+        } else if path == "/api/services" {
+            query_services_json(mut db, params.service)?
+        } else if path == "/api/errors" {
+            query_errors_json(mut db, params.limit)?
+        } else if path == "/api/deploys" {
+            query_deploys_json(mut db, params.limit)?
+        } else if path == "/api/uptime" {
+            query_uptime_json(mut db)?
+        } else {
+            query_slo_json(mut db)?
+        }
+    }
+    let body = match res {
+        .Ok(b) => {
+            qcache.put(cache_key, std.bytes.of_str(b), now_ns)
+            b
+        }
+        .Err(e) => "{\"error\":\"${e.message}\"}"
+    }
+    let _ = reply.try_send(move body)
+    std.sync.Sink.release(move reply)
+}
+
 priv fn drain_queries(
     q_ch: std.sync.Channel<LiveQueryRequest>,
     mut db: crimson.db.sqlite.SqliteDriver,
@@ -520,57 +579,27 @@ priv fn drain_queries(
             .Ok(r) => r
             .Err(_) => break
         }
-        let LiveQueryRequest { path, params, reply } = move req
-        let now_ns = std.sys.Clock.now()
-        let cache_key = "${std.text.show(db_epoch)}|${path}|${params.text}|${params.service}|${params.trace_id}|${std.text.show(params.limit)}"
-        if qcache.get(cache_key, now_ns) is .Some(hit_bytes) {
-            if (try std.text.from_utf8_slice(hit_bytes.view_of())) is .Ok(hit_str) {
-                let _ = reply.try_send(move hit_str)
-                std.sync.Sink.release(move reply)
-                continue
+        handle_one_query(move req, mut db, mut qcache, db_epoch)
+    }
+}
+
+/// Dedicated blocking query loop for `crimson web` (read-only mode): wakes immediately on
+/// incoming requests with zero 5 ms / 15.6 ms polling latency and 0% idle CPU.
+priv fn run_readonly_query_loop(
+    q_ch: std.sync.Channel<LiveQueryRequest>,
+    mut db: crimson.db.sqlite.SqliteDriver,
+) needs { std.sys.Fs, std.sys.Clock, crimson.db.DbBackend } {
+    let qcache = crimson.analytics.QueryCache.new(256, 4 * 1024 * 1024, 2_000_000_000) catch {
+        crimson.core.Error { .. } => return
+    }
+    loop {
+        match try q_ch.recv() {
+            .Ok(first) => {
+                handle_one_query(move first, mut db, mut qcache, 1)
+                drain_queries(q_ch, mut db, mut qcache, 1)
             }
+            .Err(_) => break
         }
-        let res = try {
-            if path == "/api/logs" {
-                query_logs_json(mut db, params)?
-            } else if path == "/loki/api/v1/query" || path == "/loki/api/v1/query_range" {
-                query_loki_streams_json(mut db, params)?
-            } else if path == "/api/v1/query_range" {
-                query_prom_matrix_json(mut db, params)?
-            } else if path == "/api/v1/labels" {
-                query_prom_labels_json()
-            } else if path == "/api/v1/status/buildinfo" {
-                query_prom_buildinfo_json()
-            } else if path == "/ready" {
-                "{\"ready\":true}"
-            } else if path == "/api/spans" {
-                query_spans_json(mut db, params)?
-            } else if path.starts_with("/api/traces/") {
-                let tid = path[12..path.len()].clone()
-                query_spans_json(mut db, LiveQueryParams { text: params.text, service: params.service, trace_id: tid, sql: "", limit: params.limit })?
-            } else if path == "/api/metrics" {
-                query_metrics_json(mut db, params)?
-            } else if path == "/api/services" {
-                query_services_json(mut db, params.service)?
-            } else if path == "/api/errors" {
-                query_errors_json(mut db, params.limit)?
-            } else if path == "/api/deploys" {
-                query_deploys_json(mut db, params.limit)?
-            } else if path == "/api/uptime" {
-                query_uptime_json(mut db)?
-            } else {
-                query_slo_json(mut db)?
-            }
-        }
-        let body = match res {
-            .Ok(b) => {
-                qcache.put(cache_key, std.bytes.of_str(b), now_ns)
-                b
-            }
-            .Err(e) => "{\"error\":\"${e.message}\"}"
-        }
-        let _ = reply.try_send(move body)
-        std.sync.Sink.release(move reply)
     }
 }
 
@@ -2453,6 +2482,8 @@ pub fn run_http_server(
             )
             _mon_task.join()
             std.sync.Channel.close_drain(move mon_ch) { move sp => sp.release() }
+        } else if options.read_only {
+            run_readonly_query_loop(q_ch, mut db)
         } else {
             run_periodic_flusher(
                 ch,

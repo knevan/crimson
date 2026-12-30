@@ -214,6 +214,36 @@ pub fn SqliteDriver.exec_retention(
     }
 }
 
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let first = needle[0]
+    let limit = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        if hay[i] == first {
+            let matched = true
+            let j: u64 = 1
+            while j < needle.len() {
+                if hay[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn decode_batch_rows(
     rows: crimson.db.SqlRows,
     text_filter: str,
@@ -222,6 +252,7 @@ priv fn decode_batch_rows(
     let scratch = crimson.db.CodecScratch.new()
     let out = Vec.new<StoredBatch>()
     let max_out: u64 = 16 * 1024 * 1024
+    let needle: Vec<u8> = if text_filter.is_empty() { [] } else { std.bytes.of_str(text_filter) }
     for i in 0..rows.len() {
         if out.len() >= eff_limit {
             break
@@ -255,6 +286,10 @@ priv fn decode_batch_rows(
                 .None => []
             }
             .None => []
+        }
+        // Check substring on raw decompressed bytes before allocating a UTF-8 String.
+        if !needle.is_empty() && !bytes_contains(decoded.view_of(), needle.view_of()) {
+            continue
         }
         let text = std.text.from_utf8_slice(decoded.view_of()) catch {
             std.Malformed { .. } => "[binary:${std.text.show(decoded.len())}B]"
