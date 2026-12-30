@@ -180,12 +180,42 @@ pub fn query_patterns_json(
     }
 }
 
-/// Formats persisted error groups from `error_groups`.
-pub fn query_errors_json(
+/// Loads error groups and attaches bounded cross-service `passed_on` chains.
+pub fn query_errors_with_passed_on(
     mut db: crimson.db.sqlite.SqliteDriver,
     limit: u64,
+    service_filter: str,
+    include_done: bool,
+) -> Vec<crimson.db.sqlite.StoredErrorGroup> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let errs = db.query_errors_filtered(limit, service_filter, include_done)?
+    if errs.len() < 2 {
+        return errs
+    }
+    let links = Vec.with_capacity<crimson.analytics.TraceErrorLink>(errs.len())
+    for i in 0..errs.len() {
+        let e = errs[i]
+        links.push(crimson.analytics.TraceErrorLink {
+            fingerprint: e.fingerprint.clone()
+            service: e.service.clone()
+            sample_trace_id_hex: e.sample_trace_id_hex.clone()
+            first_seen_ns: e.first_seen_ns
+        })
+    }
+    let passed = crimson.analytics.compute_passed_on(links.view_of(), crimson.analytics.MAX_PASSED_ON_GROUPS)
+    for i in 0..errs.len() {
+        errs[i].passed_on = passed[i].clone()
+    }
+    errs
+}
+
+/// Formats persisted error groups from `error_groups` including bounded `passed_on` chains.
+pub fn query_errors_filtered_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    limit: u64,
+    service_filter: str,
+    include_done: bool,
 ) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
-    let errs = db.query_errors(limit)?
+    let errs = query_errors_with_passed_on(mut db, limit, service_filter, include_done)?
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"count\":")
     out.push_u64(errs.len())
@@ -205,12 +235,27 @@ pub fn query_errors_json(
         out.push_u64(e.first_seen_ns)
         out.push_str(",\"last_seen_ns\":")
         out.push_u64(e.last_seen_ns)
-        out.push_byte(125u8)
+        out.push_str(",\"sample_trace_id\":")
+        std.json.push_str_with(mut out, e.sample_trace_id_hex, std.json.PutStrOptions {})
+        out.push_str(",\"passed_on\":[")
+        for p in 0..e.passed_on.len() {
+            if p > 0 { out.push_byte(44u8) }
+            std.json.push_str_with(mut out, e.passed_on[p], std.json.PutStrOptions {})
+        }
+        out.push_str("]}")
     }
     out.push_str("]}")
     std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"count\":0,\"errors\":[]}"
     }
+}
+
+/// Formats persisted error groups from `error_groups`.
+pub fn query_errors_json(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    limit: u64,
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    query_errors_filtered_json(mut db, limit, "", true)?
 }
 
 /// Formats uptime probe states and recent incidents from `uptime_state` and `incidents`.
@@ -351,7 +396,7 @@ pub fn dispatch_mcp_tool(
         "list_services" => query_services_json(mut db, "")?
         "get_service_detail" => query_services_json(mut db, params.service)?
         "get_service_map" => query_services_json(mut db, "")?
-        "list_errors" => query_errors_json(mut db, params.limit)?
+        "list_errors" => query_errors_filtered_json(mut db, params.limit, params.service, true)?
         "list_deploys" => query_deploys_json(mut db, params.limit)?
         "query_metrics" => query_metrics_json(mut db, params)?
         "get_uptime" => query_uptime_json(mut db)?
@@ -440,6 +485,18 @@ pub fn query_prom_labels_json() -> str {
 /// Formats a Grafana-compatible Prometheus `/api/v1/status/buildinfo` response.
 pub fn query_prom_buildinfo_json() -> str needs { crimson.db.DbBackend } {
     "{\"status\":\"success\",\"data\":{\"version\":\"${crimson.version()}\",\"application\":\"crimson\",\"storage\":\"${crimson.db.DbBackend.engine_name()}\"}}"
+}
+
+/// Opens `data_dir/crimson.db` read-write and executes a mutation closure safely.
+pub fn with_readwrite_db(
+    data_dir: str,
+    f: |mut crimson.db.sqlite.SqliteDriver| -> Result<str, crimson.core.Error> from { f },
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let db_path = std.path.join(data_dir, "crimson.db")
+    let db = crimson.db.sqlite.SqliteDriver.open(db_path, 5000)?
+    let res = f(mut db)
+    crimson.db.sqlite.SqliteDriver.close(move db)
+    res?
 }
 
 /// Opens `data_dir/crimson.db` read-only and executes a live query closure safely.

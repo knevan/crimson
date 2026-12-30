@@ -1,0 +1,861 @@
+namespace crimson.server
+
+priv const SMTP_POLL_SLICE_NS: u64 = 100_000_000
+priv const SMTP_MAX_REPLY_BYTES: u64 = 65_536
+priv const SMTP_DEFAULT_TIMEOUT_MS: u64 = 15_000
+
+/// Transport security mode for outbound SMTP notifications.
+@derive(Copy, Eq)
+pub enum SmtpTlsMode {
+    Implicit
+    StartTls
+    Plain
+}
+
+/// Outbound SMTP configuration (credentials wrapped in `std.Redacted`).
+pub struct SmtpConfig {
+    pub host: str
+    pub port: u16
+    pub tls_mode: SmtpTlsMode
+    pub from: str
+    pub to: Vec<str>
+    pub username: Option<str>
+    pub password: Option<std.Redacted<str>>
+    pub allow_private_ips: bool
+    pub timeout_ms: u64
+}
+
+/// Next protocol action decided by the pure RFC 5321 state machine.
+@derive(Eq)
+pub enum SmtpAction {
+    Send(str)
+    UpgradeTls
+    Done
+    Fail(str)
+}
+
+@derive(Copy, Eq)
+priv enum SmtpStage {
+    Greeting
+    Ehlo
+    StartTls
+    AuthPlain
+    MailFrom
+    RcptTo { idx: u64 }
+    DataCmd
+    Body
+}
+
+/// Pure, zero-I/O RFC 5321 client state machine.
+/// Enforces TLS before `AUTH PLAIN` so credentials never traverse plaintext sockets.
+pub struct SmtpState {
+    pub cfg: SmtpConfig
+    pub body_payload: str
+    stage: SmtpStage
+    tls_active: bool
+}
+
+pub fn SmtpState.new(move cfg: SmtpConfig, move body_payload: str) -> SmtpState {
+    let tls_active = cfg.tls_mode == .Implicit
+    SmtpState {
+        cfg: cfg
+        body_payload: body_payload
+        stage: .Greeting
+        tls_active: tls_active
+    }
+}
+
+/// Called after STARTTLS completes; resets negotiated capabilities and re-sends EHLO.
+pub fn SmtpState.mark_tls_active(mut st: SmtpState) -> str {
+    st.tls_active = true
+    st.stage = .Ehlo
+    "EHLO crimson\r\n"
+}
+
+priv fn ehlo_has_capability(lines: [str], keyword: str, arg: str) -> bool {
+    for i in 0..lines.len() {
+        let up = std.text.ascii_upper_str(lines[i].trim())
+        let parts = up.split(" ")
+        if parts.is_empty() || parts[0] != keyword {
+            continue
+        }
+        if arg.is_empty() {
+            return true
+        }
+        for k in 1..parts.len() {
+            if parts[k] == arg {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn SmtpState.start_envelope(mut st: SmtpState) -> SmtpAction {
+    let clean_from = crimson.rules.sanitize_header_value(st.cfg.from)
+    st.stage = .MailFrom
+    .Send("MAIL FROM:<${clean_from}>\r\n")
+}
+
+priv fn SmtpState.next_rcpt(mut st: SmtpState, idx: u64) -> SmtpAction {
+    let clean_to = crimson.rules.sanitize_header_value(st.cfg.to[idx])
+    st.stage = .RcptTo { idx: idx }
+    .Send("RCPT TO:<${clean_to}>\r\n")
+}
+
+/// Advances the RFC 5321 state machine given the server's parsed numeric code and text lines.
+pub fn SmtpState.on_reply(mut st: SmtpState, code: u32, lines: [str]) -> SmtpAction {
+    match st.stage {
+        .Greeting => {
+            if code != 220 {
+                return .Fail("SMTP greeting rejected (${std.text.show(code)})")
+            }
+            st.stage = .Ehlo
+            .Send("EHLO crimson\r\n")
+        }
+        .Ehlo => {
+            if code != 250 {
+                return .Fail("SMTP EHLO rejected (${std.text.show(code)})")
+            }
+            if !st.tls_active && st.cfg.tls_mode == .StartTls {
+                if !ehlo_has_capability(lines, "STARTTLS", "") {
+                    return .Fail("SMTP server does not advertise STARTTLS")
+                }
+                st.stage = .StartTls
+                return .Send("STARTTLS\r\n")
+            }
+            if st.cfg.username is .Some(user) && st.cfg.password is .Some(pass) {
+                if !st.tls_active {
+                    return .Fail("refusing SMTP AUTH PLAIN without active TLS")
+                }
+                if !ehlo_has_capability(lines, "AUTH", "PLAIN") {
+                    return .Fail("SMTP server does not advertise AUTH PLAIN")
+                }
+                let raw_auth = std.bytes.Bytes.with_capacity(user.len() + pass.expose().len() + 2)
+                raw_auth.push_byte(0u8)
+                raw_auth.push_str(user)
+                raw_auth.push_byte(0u8)
+                raw_auth.push_str(pass.expose())
+                let encoded = std.enc.base64_str(raw_auth.view_of(), .Standard)
+                st.stage = .AuthPlain
+                return .Send("AUTH PLAIN ${encoded}\r\n")
+            }
+            st.start_envelope()
+        }
+        .StartTls => {
+            if code == 220 {
+                .UpgradeTls
+            } else {
+                .Fail("SMTP STARTTLS rejected (${std.text.show(code)})")
+            }
+        }
+        .AuthPlain => {
+            if code == 235 {
+                st.start_envelope()
+            } else {
+                .Fail("SMTP AUTH PLAIN rejected (${std.text.show(code)})")
+            }
+        }
+        .MailFrom => {
+            if code != 250 {
+                return .Fail("SMTP MAIL FROM rejected (${std.text.show(code)})")
+            }
+            if st.cfg.to.is_empty() {
+                return .Fail("SMTP recipient list is empty")
+            }
+            st.next_rcpt(0)
+        }
+        .RcptTo { idx } => {
+            if code != 250 && code != 251 {
+                return .Fail("SMTP RCPT TO rejected (${std.text.show(code)})")
+            }
+            if idx + 1 < st.cfg.to.len() {
+                return st.next_rcpt(idx + 1)
+            }
+            st.stage = .DataCmd
+            .Send("DATA\r\n")
+        }
+        .DataCmd => {
+            if code != 354 {
+                return .Fail("SMTP DATA rejected (${std.text.show(code)})")
+            }
+            st.stage = .Body
+            .Send("${st.body_payload}.\r\n")
+        }
+        .Body => {
+            if code == 250 {
+                .Done
+            } else {
+                .Fail("SMTP message body rejected (${std.text.show(code)})")
+            }
+        }
+    }
+}
+
+/// Extracts one complete SMTP reply (single-line or multi-line) from `buf`.
+pub fn take_smtp_reply(mut buf: std.bytes.Bytes) -> Result<Option<(u32, Vec<str>)>, str> {
+    let view = buf.view_of()
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..view.len() {
+        if view[i] != 10u8 {
+            continue
+        }
+        let line = std.text.from_utf8_lossy(view[start..i])
+        start = i + 1
+        let trimmed = if line.ends_with("\r") {
+            line[0..line.len() - 1].clone()
+        } else {
+            line
+        }
+        let code_opt: Option<u64> = if trimmed.len() >= 3 && trimmed.is_char_boundary(3) {
+            try std.num.parse_u64(trimmed[0..3])
+        } else {
+            .None
+        }
+        let code = code_opt ?? 0
+        if code < 200 || code > 599 {
+            return .Err("invalid SMTP reply status line")
+        }
+        if trimmed.len() > 3 {
+            let sep = trimmed.byte(3)
+            if sep != 32u8 && sep != 45u8 {
+                return .Err("malformed SMTP reply separator")
+            }
+        }
+        let msg = if trimmed.len() > 4 { trimmed[4..trimmed.len()].clone() } else { "" }
+        lines.push(msg)
+        if trimmed.len() == 3 || trimmed.byte(3) == 32u8 {
+            buf.consume(start)
+            return .Ok(.Some((code.to_u32(), lines)))
+        }
+    }
+    if view.len() > SMTP_MAX_REPLY_BYTES {
+        return .Err("SMTP server reply exceeded 64 KiB cap")
+    }
+    .Ok(.None)
+}
+
+priv fn encode_rfc2047_header(text: str) -> str {
+    let clean = crimson.rules.sanitize_header_value(text)
+    let out = std.bytes.Bytes.with_capacity(clean.len() + 32)
+    let chunk = ""
+    let chars = clean.chars()
+    loop {
+        match chars.next() {
+            .None => break
+            .Some(ch) => {
+                let cp: u32 = ch
+                let one = std.bytes.Bytes.with_capacity(4)
+                if cp < 0x80 {
+                    one.push_byte(cp.to_u8())
+                } else if cp < 0x800 {
+                    one.push_byte((0xc0 | (cp >> 6)).to_u8())
+                    one.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                } else if cp < 0x10000 {
+                    one.push_byte((0xe0 | (cp >> 12)).to_u8())
+                    one.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+                    one.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                } else {
+                    one.push_byte((0xf0 | (cp >> 18)).to_u8())
+                    one.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+                    one.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+                    one.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                }
+                let one_str = std.text.from_utf8_lossy(one.view_of())
+                if chunk.len() + one_str.len() > 45 {
+                    if !out.is_empty() {
+                        out.push_str("\r\n ")
+                    }
+                    out.push_str("=?utf-8?B?")
+                    out.push_str(std.enc.base64_str(std.bytes.of_str(chunk), .Standard))
+                    out.push_str("?=")
+                    chunk = ""
+                }
+                chunk.push(one_str)
+            }
+        }
+    }
+    if !chunk.is_empty() || out.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\r\n ")
+        }
+        out.push_str("=?utf-8?B?")
+        out.push_str(std.enc.base64_str(std.bytes.of_str(chunk), .Standard))
+        out.push_str("?=")
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "Crimson Alert"
+    }
+}
+
+/// Formats an RFC 5322 email message with Base64 body and deterministic Message-ID deduplication.
+pub fn format_smtp_message(cfg: SmtpConfig, entry: crimson.rules.OutboxEntry) -> str {
+    let safe_from = crimson.rules.sanitize_header_value(cfg.from)
+    let safe_title = crimson.rules.sanitize_mention_injection(entry.title)
+    let safe_summary = crimson.rules.sanitize_mention_injection(entry.summary)
+    let to_buf = std.bytes.Bytes.with_capacity(64)
+    for i in 0..cfg.to.len() {
+        if i > 0 { to_buf.push_str(",\r\n ") }
+        to_buf.push_byte(60u8)
+        to_buf.push_str(crimson.rules.sanitize_header_value(cfg.to[i]))
+        to_buf.push_byte(62u8)
+    }
+    let to_hdr = std.bytes.Bytes.into_str(move to_buf) catch { std.Malformed { .. } => "" }
+    let id_hex = std.enc.hex_str(std.crypto.sha256(entry.incident_id))[0..24].clone()
+    let raw_body = "[Crimson] ${safe_title}\n\n${safe_summary}\n\nIncident: ${entry.incident_id}\n"
+    let b64 = std.enc.base64_str(std.bytes.of_str(raw_body), .Standard)
+    let wrapped = std.bytes.Bytes.with_capacity(b64.len() + 32)
+    let pos: u64 = 0
+    while pos < b64.len() {
+        let end = std.num.min(pos + 76, b64.len())
+        wrapped.push_str(b64[pos..end])
+        wrapped.push_str("\r\n")
+        pos = end
+    }
+    let body_hdr = std.bytes.Bytes.into_str(move wrapped) catch { std.Malformed { .. } => "" }
+    "From: Crimson <${safe_from}>\r\nTo: ${to_hdr}\r\nSubject: ${encode_rfc2047_header(safe_title)}\r\nMessage-ID: <${id_hex}@crimson>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${body_hdr}"
+}
+
+priv fn split_query_param(query: str, key: str) -> Option<str> {
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let kv = pairs[i]
+        if (try kv.find("=")) is .Ok(eq) {
+            if kv[0..eq] == key {
+                return .Some(kv[eq + 1..kv.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Parses `smtps://[user:pass@]host[:port]?from=a@b&to=c@d,e@f` or `smtp://...` URLs.
+pub fn parse_smtp_url(raw_url: str, allow_private_ips: bool) -> Option<SmtpConfig> {
+    let lower = std.text.ascii_lower_str(raw_url.trim())
+    let is_implicit = lower.starts_with("smtps://")
+    let is_plain_scheme = lower.starts_with("smtp://")
+    if !is_implicit && !is_plain_scheme {
+        return .None
+    }
+    let prefix_len: u64 = if is_implicit { 8 } else { 7 }
+    let rest = raw_url.trim()[prefix_len..raw_url.trim().len()].clone()
+    let (auth_host, query) = if (try rest.find("?")) is .Ok(q) {
+        (rest[0..q].clone(), rest[q + 1..rest.len()].clone())
+    } else {
+        (rest, "")
+    }
+    let (creds, host_port) = if (try auth_host.find("@")) is .Ok(at) {
+        (auth_host[0..at].clone(), auth_host[at + 1..auth_host.len()].clone())
+    } else {
+        ("", auth_host)
+    }
+    let username: Option<str> = .None
+    let password: Option<std.Redacted<str>> = .None
+    if !creds.is_empty() {
+        if (try creds.find(":")) is .Ok(col) {
+            username = .Some(creds[0..col].clone())
+            password = .Some(std.Redacted.new(creds[col + 1..creds.len()].clone()))
+        } else {
+            username = .Some(creds)
+        }
+    }
+    let (host, port) = parse_host_port(host_port, if is_implicit { 465u16 } else { 587u16 })?
+    let from = split_query_param(query, "from") ?? "crimson@localhost"
+    let to_raw = split_query_param(query, "to") ?? ""
+    let to: Vec<str> = []
+    if !to_raw.is_empty() {
+        let parts = to_raw.split(",")
+        for i in 0..parts.len() {
+            let addr = parts[i].trim()
+            if !addr.is_empty() {
+                to.push(addr.clone())
+            }
+        }
+    }
+    if to.is_empty() {
+        return .None
+    }
+    let tls_mode: SmtpTlsMode = if is_implicit {
+        .Implicit
+    } else if split_query_param(query, "starttls") == .Some("0") && password.is_none() {
+        .Plain
+    } else {
+        .StartTls
+    }
+    .Some(SmtpConfig {
+        host: host
+        port: port
+        tls_mode: tls_mode
+        from: from
+        to: to
+        username: username
+        password: password
+        allow_private_ips: allow_private_ips
+        timeout_ms: SMTP_DEFAULT_TIMEOUT_MS
+    })
+}
+
+/// Parses `host:port`, `[ipv6]:port`, or bare `host` (falling back to `default_port`).
+pub fn parse_host_port(raw: str, default_port: u16) -> Option<(str, u16)> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("[") {
+        let .Ok(close) = try s.find("]") else { return .None }
+        let host = s[1..close].clone()
+        if host.is_empty() { return .None }
+        if close + 1 == s.len() {
+            return .Some((host, default_port))
+        }
+        if s.byte(close + 1) != 58u8 {
+            return .None
+        }
+        let p_opt: Option<u64> = try std.num.parse_u64(s[close + 2..s.len()])
+        let p = p_opt ?? 0
+        if p == 0 || p > 65535 { return .None }
+        return .Some((host, p.to_u16()))
+    }
+    if (try s.find(":")) is .Ok(col) {
+        let host = s[0..col].clone()
+        let p_str = s[col + 1..s.len()].clone()
+        if p_str.contains(":") {
+            // Bare IPv6 literal without port.
+            return .Some((s.clone(), default_port))
+        }
+        let p_opt: Option<u64> = try std.num.parse_u64(p_str)
+        let p = p_opt ?? 0
+        if host.is_empty() || p == 0 || p > 65535 { return .None }
+        return .Some((host, p.to_u16()))
+    }
+    .Some((s.clone(), default_port))
+}
+
+priv fn wait_fd_ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline_ns: u64) -> Result<(), str> needs { std.sys.Poll, std.sys.Clock } {
+    let p = std.sys.Poll.open() catch { _ => return .Err("poll open failed") }
+    defer {
+        let _ = try std.sys.Poll.close(mut p)
+    }
+    std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(flag)) catch {
+        _ => return .Err("poll register failed")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err("timeout")
+        }
+        let slice = std.num.min(deadline_ns - now, SMTP_POLL_SLICE_NS)
+        let n = std.sys.Poll.wait(mut p, mut events, .Some(slice)) catch {
+            _ => return .Err("poll wait failed")
+        }
+        if n > 0 {
+            return .Ok(())
+        }
+    }
+}
+
+/// Resolves `host` (IPv4 or IPv6), enforces fail-closed SSRF policy unless `allow_private_ips`
+/// is set, and connects within a shared monotonic deadline.
+pub fn dial_tcp_with_deadline(
+    host: str,
+    port: u16,
+    allow_private_ips: bool,
+    deadline_ns: u64,
+) -> Result<std.os.Fd, str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addrs: Vec<str> = if http.parse_ip(host).is_some() {
+        [host.clone()]
+    } else {
+        std.sys.Dns.resolve(host) catch {
+            _ => return .Err("DNS resolution failed")
+        }
+    }
+    if addrs.is_empty() {
+        return .Err("no DNS addresses found")
+    }
+    let allowed: Vec<str> = []
+    for i in 0..addrs.len() {
+        if allow_private_ips || !http.is_private(addrs[i]) {
+            allowed.push(addrs[i].clone())
+        }
+    }
+    if allowed.is_empty() {
+        return .Err("target resolved to a private address (blocked by SSRF guard)")
+    }
+    let last_err = "connect failed"
+    for i in 0..allowed.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err("timeout while connecting")
+        }
+        let per_addr_deadline = now + (deadline_ns - now) / (allowed.len() - i)
+        let addr_res = try std.sys.SocketAddr.parse_ip(allowed[i], port)
+        let .Ok(sa) = addr_res else {
+            last_err = "invalid resolved IP address"
+            continue
+        }
+        match move (try std.sys.Net.connect_start(sa)) {
+            .Err(_) => { last_err = "connection refused" }
+            .Ok(started) => match move started {
+                .Connected { fd } => return .Ok(move fd)
+                .InProgress { fd } => {
+                    let wr = wait_fd_ready(fd.borrow(), .Writable, per_addr_deadline)
+                    if wr is .Err(e) {
+                        std.sys.Net.close_quiet(move fd)
+                        last_err = e
+                        continue
+                    }
+                    let fin = try std.sys.Net.connect_finish(fd)
+                    if fin.is_ok() {
+                        return .Ok(move fd)
+                    }
+                    std.sys.Net.close_quiet(move fd)
+                    last_err = "connection failed"
+                }
+            }
+        }
+    }
+    .Err(last_err)
+}
+
+priv fn send_all_plain(fd: std.os.Fd, data: [u8], deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        match (try std.sys.Net.send_from(fd, tx, sent)) {
+            .Ok(n) => {
+                if n == 0 {
+                    wait_fd_ready(fd.borrow(), .Writable, deadline_ns)?
+                } else {
+                    sent += n
+                }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    wait_fd_ready(fd.borrow(), .Writable, deadline_ns)?
+                } else {
+                    return .Err("SMTP socket write failed")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn make_tls_seed() -> Result<[u8; 32], str> needs { std.sys.Random } {
+    let rnd = std.sys.Random.bytes(32) catch { _ => return .Err("RNG failure") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32 {
+        seed[i] = rnd[i]
+    }
+    .Ok(seed)
+}
+
+priv fn format_tls_handshake_err(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .Expired => "TLS certificate expired"
+            .NotYetValid => "TLS certificate not yet valid"
+            .NameMismatch => "TLS certificate hostname mismatch"
+            _ => "TLS certificate not trusted"
+        }
+        .Truncated { .. } | .Io { .. } => "TLS connection closed during handshake"
+        _ => "TLS handshake failed (pure-Blood client supports TLS 1.3 only)"
+    }
+}
+
+priv fn smtp_talk_plain(fd: std.os.Fd, mut st: SmtpState, deadline_ns: u64) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        while take_smtp_reply(mut rx)? is .Some((code, lines)) {
+            match st.on_reply(code, lines.view_of()) {
+                .Send(cmd) => send_all_plain(fd, std.bytes.of_str(cmd), deadline_ns)?
+                .UpgradeTls => {
+                    if !rx.is_empty() {
+                        return .Err("SMTP server sent trailing bytes before STARTTLS")
+                    }
+                    return .Ok(true)
+                }
+                .Done => {
+                    let _ = send_all_plain(fd, b"QUIT\r\n", deadline_ns)
+                    return .Ok(false)
+                }
+                .Fail(reason) => return .Err(reason)
+            }
+        }
+        wait_fd_ready(fd.borrow(), .Readable, deadline_ns)?
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            e => {
+                if e.kind is .WouldBlock { continue }
+                return .Err("SMTP connection closed")
+            }
+        }
+        if n == 0 {
+            return .Err("SMTP connection closed prematurely")
+        }
+    }
+}
+
+priv fn seal_and_send_tls(
+    mut session: tls.Session,
+    fd: std.os.Fd,
+    plain: [u8],
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let need = tls.sealed_len(plain.len())
+    let tx = std.bytes.Bytes.with_capacity(need)
+    match tls.Session.seal(mut session, plain, mut tx) {
+        .Ok(()) => send_all_plain(fd, tx.view_of(), deadline_ns)
+        .Err(e) => .Err(format_tls_handshake_err(e))
+    }
+}
+
+priv fn smtp_talk_tls(
+    move session: tls.Session,
+    fd: std.os.Fd,
+    mut rx_wire: std.bytes.Bytes,
+    mut st: SmtpState,
+    initial_cmd: str,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let s = move session
+    let tx_wire = std.bytes.Bytes.with_capacity(2048)
+    let plain_rx = std.bytes.Bytes.with_capacity(4096)
+    if !initial_cmd.is_empty() {
+        if seal_and_send_tls(mut s, fd, std.bytes.of_str(initial_cmd), deadline_ns) is .Err(e) {
+            tls.Session.abort(move s)
+            return .Err(e)
+        }
+    }
+    loop {
+        match take_smtp_reply(mut plain_rx) {
+            .Err(msg) => {
+                tls.Session.abort(move s)
+                return .Err(msg)
+            }
+            .Ok(.Some((code, lines))) => match st.on_reply(code, lines.view_of()) {
+                .Send(cmd) => {
+                    if seal_and_send_tls(mut s, fd, std.bytes.of_str(cmd), deadline_ns) is .Err(e) {
+                        tls.Session.abort(move s)
+                        return .Err(e)
+                    }
+                    continue
+                }
+                .UpgradeTls => {
+                    tls.Session.abort(move s)
+                    return .Err("unexpected nested STARTTLS")
+                }
+                .Done => {
+                    let _ = seal_and_send_tls(mut s, fd, b"QUIT\r\n", deadline_ns)
+                    let close_tx = std.bytes.Bytes.with_capacity(256)
+                    tls.Session.close_notify(move s, mut close_tx)
+                    let _ = send_all_plain(fd, close_tx.view_of(), deadline_ns)
+                    return .Ok(())
+                }
+                .Fail(reason) => {
+                    tls.Session.abort(move s)
+                    return .Err(reason)
+                }
+            }
+            .Ok(.None) => {}
+        }
+        tx_wire.clear()
+        match try tls.Session.open(mut s, mut rx_wire, mut plain_rx, mut tx_wire) {
+            .Err(e) => {
+                tls.Session.abort(move s)
+                return .Err(format_tls_handshake_err(e))
+            }
+            .Ok(opened) => {
+                if !tx_wire.is_empty() {
+                    let _ = send_all_plain(fd, tx_wire.view_of(), deadline_ns)
+                    tx_wire.clear()
+                }
+                match opened {
+                    .Data | .Handled => continue
+                    .PeerClosed => {
+                        tls.Session.abort(move s)
+                        return .Err("SMTP TLS peer closed prematurely")
+                    }
+                    .NeedMore => {}
+                }
+            }
+        }
+        if wait_fd_ready(fd.borrow(), .Readable, deadline_ns) is .Err(e) {
+            tls.Session.abort(move s)
+            return .Err(e)
+        }
+        match try std.sys.Net.recv_upto(fd, mut rx_wire, 16_640) {
+            .Ok(n) => {
+                if n == 0 {
+                    tls.Session.abort(move s)
+                    return .Err("SMTP TLS closed prematurely")
+                }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { continue }
+                tls.Session.abort(move s)
+                return .Err("SMTP TLS read failed")
+            }
+        }
+    }
+}
+
+/// Sends a single sanitized alert notification via SMTP (implicit TLS or STARTTLS + AUTH PLAIN).
+/// Uses Blood's pure `tls` client (TLS 1.3 only until `tls.openssl` is enabled).
+pub fn send_smtp_once(
+    cfg: SmtpConfig,
+    entry: crimson.rules.OutboxEntry,
+) -> Result<(), str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let body = format_smtp_message(cfg, entry)
+    let timeout = if cfg.timeout_ms == 0 { SMTP_DEFAULT_TIMEOUT_MS } else { cfg.timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + timeout * 1_000_000
+    let need_tls_upgrade = cfg.tls_mode == .Implicit
+    let st = SmtpState.new(cfg.clone(), body)
+    let fd = dial_tcp_with_deadline(cfg.host, cfg.port, cfg.allow_private_ips, deadline_ns)?
+    if !need_tls_upgrade {
+        let res = smtp_talk_plain(fd, mut st, deadline_ns)
+        match res {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            .Ok(upgrade) => {
+                if !upgrade {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Ok(())
+                }
+            }
+        }
+    }
+    let first_cmd = if cfg.tls_mode == .StartTls { st.mark_tls_active() } else { "" }
+    let sni = tls.ServerName.parse(cfg.host) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("invalid SMTP TLS server name")
+        }
+    }
+    let roots = tls.TrustStore.system() catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("system TLS trust store unavailable")
+        }
+    }
+    let seed = match make_tls_seed() {
+        .Ok(sd) => sd
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    let now_wall = std.sys.Clock.wall()
+    let rx_wire = std.bytes.Bytes.with_capacity(4096)
+    let tx_wire = std.bytes.Bytes.with_capacity(4096)
+    let hs_res: Result<tls.Session, str> = loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(tls.ClientConfig { server_name: sni, roots: roots }, seed, now_wall)) {
+        match move (try hs.step(mut rx_wire, mut tx_wire)) {
+            .Err(e) => break .Err(format_tls_handshake_err(e))
+            .Ok(prog) => match move prog {
+                .Established { session, peer: _ } => break .Ok(move session)
+                .NeedMore { hs: waiting } => {
+                    if send_all_plain(fd, tx_wire.view_of(), deadline_ns) is .Err(se) {
+                        let _ = waiting.abort()
+                        break .Err(se)
+                    }
+                    tx_wire.clear()
+                    if wait_fd_ready(fd.borrow(), .Readable, deadline_ns) is .Err(we) {
+                        let _ = waiting.abort()
+                        break .Err(we)
+                    }
+                    match try std.sys.Net.recv_upto(fd, mut rx_wire, 16_640) {
+                        .Ok(n) => {
+                            if n == 0 {
+                                let _ = waiting.abort()
+                                break .Err("SMTP TLS closed during handshake")
+                            }
+                            continue(waiting)
+                        }
+                        .Err(_) => {
+                            let _ = waiting.abort()
+                            break .Err("SMTP TLS read failed during handshake")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let send_res = match move hs_res {
+        .Err(e) => .Err(e)
+        .Ok(session) => smtp_talk_tls(move session, fd, mut rx_wire, mut st, first_cmd, deadline_ns)
+    }
+    std.sys.Net.close_quiet(move fd)
+    send_res
+}
+
+test "SmtpState enforces TLS before AUTH PLAIN and parses multi-line EHLO replies" {
+    let cfg = SmtpConfig {
+        host: "smtp.example.com"
+        port: 587
+        tls_mode: .StartTls
+        from: "alerts@example.com"
+        to: ["ops@example.com"]
+        username: .Some("bot")
+        password: .Some(std.Redacted.new("secret"))
+        allow_private_ips: false
+        timeout_ms: 5000
+    }
+    let st = SmtpState.new(cfg, "Subject: Test\r\n\r\nhi\r\n")
+    assert st.on_reply(220, ["ready"]) == .Send("EHLO crimson\r\n")
+    assert st.on_reply(250, ["smtp.example.com", "STARTTLS"]) == .Send("STARTTLS\r\n")
+    assert st.on_reply(220, ["go ahead"]) == .UpgradeTls
+    assert st.mark_tls_active() == "EHLO crimson\r\n"
+    let auth_act = st.on_reply(250, ["smtp.example.com", "AUTH PLAIN LOGIN"])
+    assert match auth_act { .Send(s) => s.starts_with("AUTH PLAIN "), _ => false }
+    assert st.on_reply(235, ["ok"]) == .Send("MAIL FROM:<alerts@example.com>\r\n")
+    assert st.on_reply(250, ["ok"]) == .Send("RCPT TO:<ops@example.com>\r\n")
+    assert st.on_reply(250, ["ok"]) == .Send("DATA\r\n")
+    assert match st.on_reply(354, ["end with dot"]) { .Send(s) => s.ends_with(".\r\n"), _ => false }
+    assert st.on_reply(250, ["queued"]) == .Done
+
+    // Refuse plaintext AUTH PLAIN.
+    let plain_cfg = SmtpConfig {
+        host: "smtp.example.com"
+        port: 25
+        tls_mode: .Plain
+        from: "a@b.com"
+        to: ["c@d.com"]
+        username: .Some("bot")
+        password: .Some(std.Redacted.new("pw"))
+        allow_private_ips: false
+        timeout_ms: 5000
+    }
+    let pst = SmtpState.new(plain_cfg, "body\r\n")
+    let _ = pst.on_reply(220, ["hi"])
+    let refused = pst.on_reply(250, ["smtp", "AUTH PLAIN"])
+    assert match refused { .Fail(_) => true, _ => false }
+
+    // Multi-line reply parser.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("250-smtp.example.com\r\n250 AUTH PLAIN\r\n")
+    let parsed = take_smtp_reply(mut buf)
+    assert match parsed { .Ok(.Some((250, lines))) => lines.len() == 2 && buf.is_empty(), _ => false }
+
+    // URL parsing & RFC 2047 header injection neutralization.
+    let u = parse_smtp_url("smtps://bot:pw@smtp.example.com:465?from=a@x.com&to=b@x.com,c@x.com", false)
+    assert u is .Some(sc) && sc.tls_mode == .Implicit && sc.port == 465 && sc.to.len() == 2
+    let msg = format_smtp_message(u ?? SmtpConfig {
+        host: "x", port: 465, tls_mode: .Implicit, from: "a@x", to: ["b@x"], username: .None, password: .None, allow_private_ips: false, timeout_ms: 1000
+    }, crimson.rules.OutboxEntry {
+        incident_id: "inc-42"
+        destination_id: "mail"
+        channel: .EmailSmtp
+        title: "API Down\r\nBcc: evil@x.com"
+        summary: "latency high"
+        created_ms: 0
+        next_attempt_ms: 0
+        attempts: 0
+    })
+    assert !msg.contains("\r\nBcc:")
+    assert msg.contains("Message-ID:")
+    assert msg.contains("=?utf-8?B?")
+}

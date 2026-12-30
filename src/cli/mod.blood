@@ -56,6 +56,13 @@ pub struct ParsedCli {
     pub tui_view: TuiView = .Overview
     pub tui_once: bool = false
     pub tui_refresh_ms: u64 = 1000
+    pub tui_width: u64 = 80
+    pub tui_detail: str = ""
+    pub env_filter: str = ""
+    pub level_filter: str = ""
+    pub include_done: bool = false
+    pub error_action_state: str = ""
+    pub error_action_id: str = ""
     pub limit: u64 = 50
     pub service: str = ""
     pub trace_id: str = ""
@@ -102,6 +109,13 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
     let tui_view: TuiView = .Overview
     let tui_once = false
     let tui_refresh_ms: u64 = 1000
+    let tui_width: u64 = 80
+    let tui_detail = ""
+    let env_filter = ""
+    let level_filter = ""
+    let include_done = false
+    let error_action_state = ""
+    let error_action_id = ""
     let limit: u64 = 50
     let service = ""
     let trace_id = ""
@@ -123,6 +137,35 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
             allow_private_probes = true
         } else if a == "--once" {
             tui_once = true
+        } else if a == "--all" {
+            include_done = true
+        } else if a == "--width" && i + 1 < args.len() {
+            i += 1
+            let w_opt: Option<u64> = try std.num.parse_u64(args[i])
+            if w_opt is .Some(w) {
+                tui_width = w
+            }
+        } else if a == "--detail" && i + 1 < args.len() {
+            i += 1
+            tui_detail = args[i].clone()
+        } else if a == "--env" && i + 1 < args.len() {
+            i += 1
+            env_filter = args[i].clone()
+        } else if a == "--level" && i + 1 < args.len() {
+            i += 1
+            level_filter = args[i].clone()
+        } else if a == "--resolve" && i + 1 < args.len() {
+            i += 1
+            error_action_state = "resolved"
+            error_action_id = args[i].clone()
+        } else if a == "--ignore" && i + 1 < args.len() {
+            i += 1
+            error_action_state = "ignored"
+            error_action_id = args[i].clone()
+        } else if a == "--reopen" && i + 1 < args.len() {
+            i += 1
+            error_action_state = "open"
+            error_action_id = args[i].clone()
         } else if a == "--view" && i + 1 < args.len() {
             i += 1
             tui_view = parse_tui_view(args[i])
@@ -290,6 +333,13 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli {
         tui_view: tui_view
         tui_once: tui_once
         tui_refresh_ms: tui_refresh_ms
+        tui_width: tui_width
+        tui_detail: tui_detail
+        env_filter: env_filter
+        level_filter: level_filter
+        include_done: include_done
+        error_action_state: error_action_state
+        error_action_id: error_action_id
         limit: limit
         service: service
         trace_id: trace_id
@@ -442,16 +492,59 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
                 0u8
             }
             .Mcp => {
-                crimson.server.run_mcp_stdio(parsed.data_dir) catch {
-                    err => {
-                        std.sys.Stdio.write_out("error: ${err.format()}\n")?
-                        return 1u8
+                if parsed.port is .Some(mcp_port) {
+                    let mcp_opts = crimson.server.McpHttpOptions {
+                        host: parsed.host
+                        port: mcp_port
+                        data_dir: parsed.data_dir
+                        auth_token: env_token
+                        allow_insecure_non_loopback: parsed.allow_insecure
+                        max_connections: 64
+                    }
+                    crimson.server.run_mcp_http(mcp_opts) catch {
+                        err => {
+                            std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                            return 1u8
+                        }
+                    }
+                } else {
+                    crimson.server.run_mcp_stdio(parsed.data_dir) catch {
+                        err => {
+                            std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                            return 1u8
+                        }
                     }
                 }
                 0u8
             }
             .Tui => {
-                run_tui(parsed.data_dir, parsed.tui_view, parsed.tui_once, parsed.tui_refresh_ms) catch {
+                if !parsed.error_action_id.is_empty() && !parsed.error_action_state.is_empty() {
+                    let target_id = parsed.error_action_id.clone()
+                    let target_state = parsed.error_action_state.clone()
+                    let _ = crimson.server.with_readwrite_db(parsed.data_dir) { mut db =>
+                        try {
+                            match db.update_error_state(target_id, target_state)? {
+                                .Some(fp) => fp
+                                .None => fail crimson.core.Error.not_found("error group '${target_id}' not found")
+                            }
+                        }
+                    } catch {
+                        err => {
+                            std.sys.Stdio.write_out("error: ${err.format()}\n")?
+                            return 1u8
+                        }
+                    }
+                }
+                let flt = TuiFilter {
+                    service: parsed.service
+                    env: parsed.env_filter
+                    level: parsed.level_filter
+                    text: parsed.text
+                    include_done: parsed.include_done
+                    detail_id: parsed.tui_detail
+                    width: parsed.tui_width
+                }
+                run_tui_filtered(parsed.data_dir, parsed.tui_view, flt, parsed.tui_once, parsed.tui_refresh_ms) catch {
                     err => {
                         std.sys.Stdio.write_out("error: ${err.format()}\n")?
                         return 1u8
@@ -583,8 +676,25 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, 
                 0u8
             }
             .Errors => {
+                if !parsed.error_action_id.is_empty() && !parsed.error_action_state.is_empty() {
+                    let target_id = parsed.error_action_id.clone()
+                    let target_state = parsed.error_action_state.clone()
+                    let updated = crimson.server.with_readwrite_db(parsed.data_dir) { mut db =>
+                        try {
+                            match db.update_error_state(target_id, target_state)? {
+                                .Some(fp) => "{\"updated\":true,\"fingerprint\":\"${fp}\",\"state\":\"${target_state}\"}"
+                                .None => fail crimson.core.Error.not_found("error group '${target_id}' not found")
+                            }
+                        }
+                    } catch {
+                        err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
+                    }
+                    let rendered = if parsed.format == .Json { format_cli_result_json(updated, false, false) } else { sanitize_terminal_text(updated) }
+                    std.sys.Stdio.write_out("${rendered}\n")?
+                    return 0u8
+                }
                 let out = crimson.server.with_readonly_db(parsed.data_dir) { mut db =>
-                    try { crimson.server.query_errors_json(mut db, parsed.limit)? }
+                    try { crimson.server.query_errors_filtered_json(mut db, parsed.limit, parsed.service, parsed.include_done)? }
                 } catch {
                     err => { std.sys.Stdio.write_out("error: ${err.format()}\n")?; return 1u8 }
                 }

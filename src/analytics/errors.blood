@@ -143,6 +143,68 @@ pub fn correlate_trace_errors(events: [ErrorEvent]) -> Vec<ErrorGroup> {
     out
 }
 
+/// Lightweight link tuple used for bounded cross-service `passed_on` correlation.
+pub struct TraceErrorLink {
+    pub fingerprint: str
+    pub service: str
+    pub sample_trace_id_hex: str
+    pub first_seen_ns: u64
+}
+
+/// Default cap on error groups inspected during `passed_on` correlation so read latency
+/// remains strictly bounded even when hundreds of distinct groups match.
+pub const MAX_PASSED_ON_GROUPS: u64 = 128
+
+/// Computes downstream `passed_on` services for each error group that shares a non-empty
+/// `sample_trace_id_hex`, attributing the earliest `first_seen_ns` row as the originator.
+/// Returns a parallel `Vec<Vec<str>>` aligned with `links` (empty when unshared or over cap).
+pub fn compute_passed_on(links: [TraceErrorLink], max_groups: u64) -> Vec<Vec<str>> {
+    let n = links.len()
+    let out: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(n)
+    for _ in 0..n {
+        out.push([])
+    }
+    let cap = if max_groups == 0 { MAX_PASSED_ON_GROUPS } else { max_groups }
+    let scan_n = std.num.min(n, cap)
+    if scan_n < 2 {
+        return out
+    }
+    let by_trace = Map.new<str, Vec<u64>>()
+    for i in 0..scan_n {
+        let tid = links[i].sample_trace_id_hex.trim()
+        if tid.is_empty() {
+            continue
+        }
+        let idxs = by_trace.lookup(tid) ?? []
+        idxs.push(i)
+        by_trace.insert(tid.clone(), idxs)
+    }
+    by_trace.for_each() { _tid, idxs =>
+        if idxs.len() < 2 {
+            return
+        }
+        let root_idx = idxs[0]
+        for a in 1..idxs.len() {
+            let cand = idxs[a]
+            if links[cand].first_seen_ns < links[root_idx].first_seen_ns {
+                root_idx = cand
+            }
+        }
+        let root_svc = links[root_idx].service
+        let down: Vec<str> = []
+        for a in 0..idxs.len() {
+            let svc = links[idxs[a]].service
+            if !svc.is_empty() && svc != root_svc && !down.contains(svc) {
+                down.push(svc.clone())
+            }
+        }
+        if !down.is_empty() {
+            out[root_idx] = down
+        }
+    }
+    out
+}
+
 test "error fingerprinting normalizes variables and correlates root-cause across services" {
     let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
     let e1 = ErrorEvent {
@@ -173,4 +235,18 @@ test "error fingerprinting normalizes variables and correlates root-cause across
     grp.lifecycle = .Resolved
     grp.record_occurrence(99, tid)
     assert grp.lifecycle == .Regressed
+
+    // Bounded passed_on correlation assigns downstream services to the earliest originator.
+    let passed = compute_passed_on([
+        TraceErrorLink { fingerprint: "fp-gw", service: "gateway", sample_trace_id_hex: "0123456789abcdef0011223344556677", first_seen_ns: 200 }
+        TraceErrorLink { fingerprint: "fp-pay", service: "payments", sample_trace_id_hex: "0123456789abcdef0011223344556677", first_seen_ns: 100 }
+        TraceErrorLink { fingerprint: "fp-auth", service: "auth", sample_trace_id_hex: "0123456789abcdef0011223344556677", first_seen_ns: 250 }
+        TraceErrorLink { fingerprint: "fp-other", service: "billing", sample_trace_id_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", first_seen_ns: 50 }
+    ], 128)
+    assert passed[0].is_empty()
+    assert passed[1].len() == 2
+    assert passed[1].contains("gateway")
+    assert passed[1].contains("auth")
+    assert passed[2].is_empty()
+    assert passed[3].is_empty()
 }

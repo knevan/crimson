@@ -1,0 +1,386 @@
+namespace crimson.server
+
+priv const MCP_HTTP_MAX_BODY_BYTES: u64 = 1024 * 1024
+priv const MCP_HTTP_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\n"
+
+/// Options for Crimson's read-only MCP Streamable HTTP transport (`POST /mcp`).
+pub struct McpHttpOptions {
+    pub host: str
+    pub port: u16
+    pub data_dir: str
+    pub auth_token: Option<std.Redacted<str>>
+    pub allow_insecure_non_loopback: bool
+    pub max_connections: u64
+}
+
+/// Checks whether a `Host` header points to a loopback address (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn is_loopback_host_header(raw_host: str) -> bool {
+    let h = std.text.ascii_lower_str(raw_host.trim())
+    if h.is_empty() {
+        return false
+    }
+    if h.starts_with("[::1]") {
+        return h.len() == 5 || h.byte(5) == 58u8
+    }
+    let bare = if (try h.find(":")) is .Ok(col) { h[0..col].clone() } else { h }
+    bare == "localhost" || bare == "127.0.0.1"
+}
+
+priv fn write_mcp_http_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    content_type: str,
+    body: [u8],
+    date: [u8],
+    close: bool,
+) {
+    let reason = match status {
+        200 => "OK"
+        202 => "Accepted"
+        204 => "No Content"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Payload Too Large"
+        _ => "Internal Server Error"
+    }
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_byte(32u8)
+    tx.push_str(reason)
+    tx.push_str("\r\nContent-Type: ")
+    tx.push_str(content_type)
+    tx.push_str("\r\nContent-Length: ")
+    tx.push_u64(body.len())
+    tx.push_str("\r\n")
+    tx.push_str(MCP_HTTP_SEC_HEADERS)
+    if status == 401 {
+        tx.push_str("WWW-Authenticate: Bearer\r\n")
+    }
+    if status == 405 {
+        tx.push_str("Allow: POST, OPTIONS, DELETE\r\n")
+    }
+    if !date.is_empty() {
+        tx.push_str("Date: ")
+        tx.push_bytes(date)
+        tx.push_str("\r\n")
+    }
+    tx.push_str(if close { "Connection: close\r\n\r\n" } else { "Connection: keep-alive\r\n\r\n" })
+    if !body.is_empty() {
+        tx.push_bytes(body)
+    }
+}
+
+/// Linear request forwarded from `McpHttpHandler` to the backend-agnostic read-only DB task.
+pub linear struct McpToolCallReq {
+    pub tool_name: str
+    pub params: LiveQueryParams
+    pub reply: std.sync.Sink<str>
+}
+
+pub fn McpToolCallReq.release(move r: McpToolCallReq) {
+    let McpToolCallReq { tool_name: _, params: _, reply } = move r
+    std.sync.Sink.release(move reply)
+}
+
+/// Pure-Blood `http.Handler` serving MCP Streamable HTTP (`POST /mcp`).
+/// Enforces read-only tools, `<untrusted_telemetry>` framing, secret redaction,
+/// loopback `Host` validation, and optional constant-time SHA-256 Bearer auth.
+/// Routes tool queries over a channel so both `bsqlite` and `crimson-turso` work seamlessly.
+pub linear struct McpHttpHandler {
+    pub auth: crimson.pipeline.IngestAuthConfig
+    pub allow_insecure_non_loopback: bool
+    session: mcp.Session
+    tool_tx: std.sync.Sink<McpToolCallReq>
+}
+
+pub fn McpHttpHandler.release(move h: McpHttpHandler) {
+    let McpHttpHandler { auth: _, allow_insecure_non_loopback: _, session: _, tool_tx } = move h
+    std.sync.Sink.release(move tool_tx)
+}
+
+pub fn McpHttpHandler.new(
+    auth: crimson.pipeline.IngestAuthConfig,
+    allow_insecure_non_loopback: bool,
+    move tool_tx: std.sync.Sink<McpToolCallReq>,
+) -> McpHttpHandler fails { crimson.core.Error } {
+    let catalog = match try crimson.mcp.build_readonly_catalog() {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sync.Sink.release(move tool_tx)
+            fail e
+        }
+    }
+    let session = mcp.Session.new(
+        mcp.Session.Config.new("crimson", crimson.version()),
+        move catalog,
+    ) catch {
+        e => {
+            std.sync.Sink.release(move tool_tx)
+            fail crimson.core.Error.invalid_config("failed to start MCP HTTP session: ${std.text.show(e)}")
+        }
+    }
+    McpHttpHandler {
+        auth: auth.clone()
+        allow_insecure_non_loopback: allow_insecure_non_loopback
+        session: session
+        tool_tx: move tool_tx
+    }
+}
+
+priv fn header_opt_from_head(head: http.RequestHead, rx: [u8], name: str) -> Option<str> {
+    match try http.header(rx, head, name) {
+        .Ok(sp) => {
+            let off = sp.off.to_u64()
+            let len = sp.len.to_u64()
+            match try std.text.from_utf8_slice(rx[off..(off + len)]) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+impl http.Handler for McpHttpHandler {
+    fn check_head(
+        mut h: Self,
+        head: http.RequestHead,
+        rx: [u8],
+        date: [u8],
+        mut tx: std.bytes.Bytes,
+    ) -> bool {
+        let path = http.path(rx, head)
+        if path != "/mcp" {
+            write_mcp_http_response(mut tx, 404u16, "application/json", b"{\"error\":\"not found\"}", date, true)
+            return false
+        }
+        let method = http.method_name(head.method)
+        if method != "POST" && method != "OPTIONS" && method != "DELETE" {
+            write_mcp_http_response(mut tx, 405u16, "application/json", b"{\"error\":\"method not allowed\"}", date, true)
+            return false
+        }
+        if !h.allow_insecure_non_loopback && h.auth.expected_key_sha256.is_none() {
+            let host_hdr = header_opt_from_head(head, rx, "host") ?? ""
+            if !is_loopback_host_header(host_hdr) {
+                write_mcp_http_response(
+                    mut tx,
+                    403u16,
+                    "application/json",
+                    b"{\"error\":\"MCP HTTP requires loopback Host or Bearer auth\"}",
+                    date,
+                    true,
+                )
+                return false
+            }
+        }
+        if h.auth.expected_key_sha256.is_some() {
+            let auth_hdr = header_opt_from_head(head, rx, "authorization")
+            if (try crimson.pipeline.verify_ingest_auth(h.auth, auth_hdr)).is_err() {
+                write_mcp_http_response(mut tx, 401u16, "application/json", b"{\"error\":\"unauthorized\"}", date, true)
+                return false
+            }
+        }
+        true
+    }
+
+    fn handle(
+        mut h: Self,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) {
+        let method = http.method_name(req.head.method)
+        if method == "OPTIONS" || method == "DELETE" {
+            write_mcp_http_response(mut tx, 204u16, "text/plain", b"", date, close)
+            return
+        }
+        let b_off = req.body.off.to_u64()
+        let b_len = req.body.len.to_u64()
+        let body = rx[b_off..(b_off + b_len)]
+        if body.is_empty() {
+            write_mcp_http_response(
+                mut tx,
+                400u16,
+                "application/json",
+                b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"empty MCP request body\"}}",
+                date,
+                close,
+            )
+            return
+        }
+        if body.len() > MCP_HTTP_MAX_BODY_BYTES {
+            write_mcp_http_response(
+                mut tx,
+                413u16,
+                "application/json",
+                b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"MCP message exceeds 1 MiB limit\"}}",
+                date,
+                close,
+            )
+            return
+        }
+        let ev = h.session.feed(body)
+        if ev is .Some(event) {
+            if event is .CallTool { call } {
+                let tool_params = parse_mcp_query_params(call.arguments_raw)
+                let reply_ch = std.sync.Channel.new<str>(1)
+                let reply_tx = reply_ch.sink()
+                let t_req = McpToolCallReq {
+                    tool_name: call.name.clone()
+                    params: tool_params
+                    reply: move reply_tx
+                }
+                let sent = match h.tool_tx.try_send(move t_req) {
+                    .Ok(()) => true
+                    .Err(.Full { item }) => {
+                        item.release()
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        item.release()
+                        false
+                    }
+                }
+                let text = if sent {
+                    match reply_ch.recv_timeout(10_000_000_000u64) {
+                        .Ok(ans) => ans
+                        .Err(_) => "{\"error\":\"MCP query timed out\"}"
+                    }
+                } else {
+                    "{\"error\":\"MCP query queue busy\"}"
+                }
+                std.sync.Channel.close_drain(move reply_ch) { move _x => {} }
+                let result = crimson.mcp.frame_untrusted_payload(call.name, text, crimson.mcp.SafetyOptions.strict())
+                let _ = h.session.reply_tool(call.id, move result)
+            }
+        }
+        let out_msgs = h.session.take_outbound()
+        if out_msgs.is_empty() {
+            write_mcp_http_response(mut tx, 202u16, "application/json", b"", date, close)
+            return
+        }
+        write_mcp_http_response(mut tx, 200u16, "application/json", out_msgs[0].bytes.view_of(), date, close)
+    }
+}
+
+priv fn run_mcp_http_db_loop(
+    q_ch: std.sync.Channel<McpToolCallReq>,
+    mut db: crimson.db.sqlite.SqliteDriver,
+) needs { crimson.db.DbBackend } {
+    loop {
+        match try q_ch.recv() {
+            .Ok(req) => {
+                let McpToolCallReq { tool_name, params, reply } = move req
+                let body = dispatch_mcp_tool(mut db, tool_name, params) catch {
+                    e => "{\"error\":\"${e.message}\"}"
+                }
+                let _ = reply.try_send(move body)
+                std.sync.Sink.release(move reply)
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Runs Crimson's read-only MCP Streamable HTTP server (`POST /mcp`).
+pub fn run_mcp_http(
+    opts: McpHttpOptions,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, crimson.db.DbBackend } fails { crimson.core.Error } {
+    let (_, addr_v4_opt, is_loopback) = parse_bind_addr(opts.host, opts.port)?
+    let .Some(addr) = addr_v4_opt else {
+        fail crimson.core.Error.invalid_config("MCP Streamable HTTP currently supports IPv4 bind addresses (use 127.0.0.1)")
+    }
+    let has_token = opts.auth_token.is_some()
+    if !is_loopback && !has_token && !opts.allow_insecure_non_loopback {
+        fail crimson.core.Error.invalid_config("refusing non-loopback MCP HTTP bind without --auth-token-env or --allow-insecure-non-loopback")
+    }
+    let db_path = std.path.join(opts.data_dir, "crimson.db")
+    let db = crimson.db.sqlite.SqliteDriver.open_ro(db_path)?
+    let q_ch = std.sync.Channel.new<McpToolCallReq>(64)
+    let tool_tx = q_ch.sink()
+    let auth = crimson.pipeline.IngestAuthConfig.from_secret(opts.auth_token, opts.allow_insecure_non_loopback)
+    let handler = match try McpHttpHandler.new(auth, opts.allow_insecure_non_loopback, move tool_tx) {
+        .Ok(h) => move h
+        .Err(e) => {
+            crimson.db.sqlite.SqliteDriver.close(move db)
+            std.sync.Channel.close_drain(move q_ch) { move r => r.release() }
+            fail e
+        }
+    }
+    let http_cfg = http.Config {
+        max_body: MCP_HTTP_MAX_BODY_BYTES
+        idle_ms: 60_000
+        read_progress_ms: 15_000
+        write_ms: 30_000
+    }
+    let listener = http.listen_on(addr, opts.port) catch {
+        e => {
+            handler.release()
+            crimson.db.sqlite.SqliteDriver.close(move db)
+            std.sync.Channel.close_drain(move q_ch) { move r => r.release() }
+            fail crimson.core.Error.transport("failed to bind MCP HTTP port ${std.text.show(opts.port)}: ${std.text.show(e)}")
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("crimson mcp listening on http://${opts.host}:${std.text.show(opts.port)}/mcp (read-only)\n")
+    let max_conns = if opts.max_connections == 0 { 64u64 } else { opts.max_connections }
+    let h_ch = std.sync.Channel.new<McpHttpHandler>(1)
+    match h_ch.try_send(move handler) {
+        .Ok(()) => {}
+        .Err(.Full { item }) => item.release()
+        .Err(.Closed { item }) => item.release()
+    }
+    let l_raw = std.os.into_raw(move listener)
+    let srv_res: Result<(), crimson.core.Error> = .Ok(())
+    scope {
+        let srv_task = fork {
+            let lfd = std.os.from_raw(l_raw)
+            match h_ch.try_recv() {
+                .Ok(h) => {
+                    let _res = match try std.sys.Signals.open([.Int, .Term]) {
+                        .Ok(watcher) => {
+                            defer {
+                                let _ = try std.sys.SignalWatcher.close(move watcher)
+                            }
+                            let so = http.ServeOptions {
+                                addr: addr
+                                config: http_cfg
+                                max_conns: max_conns
+                                tick_ms: .None
+                                drain_ms: 2000
+                            }
+                            try http.serve_on_signals_handler_plain(lfd, mut h, watcher, so)
+                        }
+                        .Err(_) => {
+                            try http.serve_handler(lfd, mut h, http_cfg, max_conns)
+                        }
+                    }
+                    h.release()
+                    let _ = try std.sys.Fs.close(move lfd)
+                }
+                .Err(_) => {
+                    let _ = try std.sys.Fs.close(move lfd)
+                }
+            }
+        }
+        run_mcp_http_db_loop(q_ch, mut db)
+        let _ = srv_task.join()
+    }
+    std.sync.Channel.close_drain(move h_ch) { move h => h.release() }
+    crimson.db.sqlite.SqliteDriver.close(move db)
+    std.sync.Channel.close_drain(move q_ch) { move r => r.release() }
+    srv_res?
+}
+
+test "MCP HTTP loopback guard validates host headers cleanly" {
+    assert is_loopback_host_header("127.0.0.1:4320")
+    assert is_loopback_host_header("localhost:4320")
+    assert is_loopback_host_header("LOCALHOST")
+    assert is_loopback_host_header("[::1]:4320")
+    assert !is_loopback_host_header("evil.example.com")
+    assert !is_loopback_host_header("127.0.0.1.evil.com")
+}

@@ -11,6 +11,21 @@ pub enum TuiView {
     Errors
 }
 
+/// Unified dashboard filter state applied across `Overview`, `Logs`, `Spans`, `Services`, and `Errors`.
+pub struct TuiFilter {
+    pub service: str = ""
+    pub env: str = ""
+    pub level: str = ""
+    pub text: str = ""
+    pub include_done: bool = false
+    pub detail_id: str = ""
+    pub width: u64 = 80
+}
+
+pub fn TuiFilter.default() -> TuiFilter {
+    TuiFilter {}
+}
+
 pub fn parse_tui_view(raw: str) -> TuiView {
     match std.text.ascii_lower_str(raw.trim()) {
         "logs" => .Logs
@@ -33,6 +48,69 @@ priv fn tui_view_name(v: TuiView) -> str {
     }
 }
 
+/// Renders a compact single-line view tab bar keeping all 6 views visible on narrow terminals.
+pub fn render_tui_tab_bar(active: TuiView, width: u64) -> str {
+    let narrow = width < 72
+    let labels: [(TuiView, str, str); 6] = [
+        (.Overview, "1:overview", "1:ovr")
+        (.Logs, "2:logs", "2:log")
+        (.Spans, "3:spans", "3:spn")
+        (.Services, "4:services", "4:svc")
+        (.Uptime, "5:uptime", "5:upt")
+        (.Errors, "6:errors", "6:err")
+    ]
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..6u64 {
+        if i > 0 {
+            out.push_str(if narrow { " " } else { "  " })
+        }
+        let (v, full, short) = labels[i]
+        let lbl = if narrow { short } else { full }
+        if v == active {
+            out.push_str("\x1b[1;31m[")
+            out.push_str(lbl)
+            out.push_str("]\x1b[0m")
+        } else {
+            out.push_str(lbl)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => "1:ovr 2:log 3:spn 4:svc 5:upt 6:err"
+    }
+}
+
+/// Renders a Unicode block sparkline (`▁▂▃▄▅▆▇█`) with optional deploy change markers (`|`).
+pub fn render_sparkline(values: [u64], width: u64, deploy_markers: [bool]) -> str {
+    if values.is_empty() || width == 0 {
+        return "(no samples)"
+    }
+    let blocks: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let n = values.len()
+    let max_v: u64 = 0
+    for i in 0..n {
+        if values[i] > max_v {
+            max_v = values[i]
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(width * 3 + 16)
+    let start = if n > width { n - width } else { 0 }
+    for i in start..n {
+        let is_deploy = i < deploy_markers.len() && deploy_markers[i]
+        if is_deploy {
+            out.push_str("\x1b[33m|\x1b[0m")
+        } else if max_v == 0 {
+            out.push_str(blocks[0])
+        } else {
+            let scaled = (values[i] * 7) / max_v
+            let idx = std.num.min(scaled, 7u64)
+            out.push_str(blocks[idx])
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => ""
+    }
+}
+
 priv fn push_safe_line(mut out: std.bytes.Bytes, line: str, max_len: u64) {
     let safe = sanitize_terminal_text(line)
     if safe.len() > max_len {
@@ -45,14 +123,178 @@ priv fn push_safe_line(mut out: std.bytes.Bytes, line: str, max_len: u64) {
     }
 }
 
+priv fn push_divider(mut out: std.bytes.Bytes, width: u64) {
+    let w = std.num.clamp(width, 40u64, 160u64)
+    for _ in 0..w {
+        out.push_byte(45u8)
+    }
+    out.push_byte(10u8)
+}
+
+priv fn extract_filter_needle(flt: TuiFilter) -> str {
+    if !flt.text.is_empty() {
+        flt.text.clone()
+    } else if !flt.service.is_empty() {
+        flt.service.clone()
+    } else if !flt.env.is_empty() {
+        flt.env.clone()
+    } else {
+        flt.level.clone()
+    }
+}
+
+priv fn render_filter_summary(flt: TuiFilter) -> str {
+    let parts: Vec<str> = []
+    if !flt.service.is_empty() { parts.push("service=${flt.service}") }
+    if !flt.env.is_empty() { parts.push("env=${flt.env}") }
+    if !flt.level.is_empty() { parts.push("level=${flt.level}") }
+    if !flt.text.is_empty() { parts.push("text=${flt.text}") }
+    if flt.include_done { parts.push("done=shown") }
+    if parts.is_empty() {
+        ""
+    } else {
+        std.text.join(parts, " ")
+    }
+}
+
+priv fn render_rollup_charts(
+    mut out: std.bytes.Bytes,
+    rollups: [crimson.db.sqlite.StoredRollup],
+    chart_width: u64,
+) {
+    if rollups.is_empty() {
+        out.push_str("  traffic: (no rollups)\n  latency: (no rollups)\n")
+        return
+    }
+    let n = rollups.len()
+    let traffic: Vec<u64> = Vec.with_capacity<u64>(n)
+    let latency: Vec<u64> = Vec.with_capacity<u64>(n)
+    let deploys: Vec<bool> = Vec.with_capacity<bool>(n)
+    let prev_red = ""
+    let max_lat: u64 = 0
+    // Rollups arrive newest-first; iterate oldest-first for left-to-right sparklines.
+    let i = n
+    while i > 0 {
+        i -= 1
+        let r = rollups[i]
+        traffic.push(std.num.max(r.max_severity, 1u64))
+        latency.push(r.max_span_duration_ns)
+        if r.max_span_duration_ns > max_lat {
+            max_lat = r.max_span_duration_ns
+        }
+        let is_chg = !prev_red.is_empty() && !r.red_json.is_empty() && r.red_json != "[]" && r.red_json != prev_red
+        deploys.push(is_chg)
+        if !r.red_json.is_empty() && r.red_json != "[]" {
+            prev_red = r.red_json.clone()
+        }
+    }
+    let w = std.num.clamp(chart_width, 16u64, 60u64)
+    out.push_str("  traffic: ")
+    out.push_str(render_sparkline(traffic.view_of(), w, deploys.view_of()))
+    out.push_str("  (\x1b[33m|\x1b[0m=deploy)\n")
+    out.push_str("  latency: ")
+    out.push_str(render_sparkline(latency.view_of(), w, []))
+    out.push_str("  max=")
+    out.push_u64(max_lat / 1_000_000)
+    out.push_str("ms\n")
+}
+
+priv fn render_error_line(
+    mut out: std.bytes.Bytes,
+    err: crimson.db.sqlite.StoredErrorGroup,
+    max_len: u64,
+) {
+    let arrow = if err.passed_on.is_empty() {
+        ""
+    } else {
+        " -> ${std.text.join(err.passed_on, ",")}"
+    }
+    push_safe_line(
+        mut out,
+        "${err.service}${arrow} [${err.state}] x${std.text.show(err.event_count)} ${err.fingerprint}",
+        max_len,
+    )
+}
+
+priv fn render_detail_panel(
+    mut out: std.bytes.Bytes,
+    mut db: crimson.db.sqlite.SqliteDriver,
+    detail_id: str,
+    max_line: u64,
+) needs { crimson.db.DbBackend } {
+    out.push_str("\x1b[1m[Detail: ")
+    out.push_str(sanitize_terminal_text(detail_id))
+    out.push_str("]\x1b[0m\n")
+
+    // 1. Try error group match by exact/prefix fingerprint.
+    if (try db.query_error_by_prefix(detail_id)) is .Ok(.Some(grp)) {
+        out.push_str("  error: ")
+        render_error_line(mut out, grp, max_line)
+        if !grp.sample_trace_id_hex.is_empty() {
+            out.push_str("  root-cause trace: ")
+            push_safe_line(mut out, grp.sample_trace_id_hex, max_line)
+            if (try db.query_trace_by_id(grp.sample_trace_id_hex, 5)) is .Ok(tbatches) {
+                if !tbatches.is_empty() {
+                    out.push_str("\n\x1b[1m[Nearby Context]\x1b[0m\n")
+                    let ctx = db.query_batch_context(tbatches[0].batch_seq, 2) catch { crimson.core.Error { .. } => [] }
+                    for i in 0..ctx.len() {
+                        let mark = if ctx[i].batch_seq == tbatches[0].batch_seq { ">" } else { " " }
+                        out.push_str("  ${mark} #")
+                        out.push_u64(ctx[i].batch_seq)
+                        out.push_str(" ")
+                        push_safe_line(mut out, ctx[i].payload_text, max_line)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 2. Try batch sequence lookup with before/after context.
+    let seq_opt: Option<u64> = try std.num.parse_u64(detail_id)
+    if seq_opt is .Some(seq) {
+        let ctx = db.query_batch_context(seq, 2) catch { crimson.core.Error { .. } => [] }
+        if ctx.is_empty() {
+            out.push_str("  (no batch found for seq #${std.text.show(seq)})\n")
+            return
+        }
+        for i in 0..ctx.len() {
+            let mark = if ctx[i].batch_seq == seq { ">" } else { " " }
+            out.push_str("  ${mark} #")
+            out.push_u64(ctx[i].batch_seq)
+            out.push_str(" (")
+            out.push_u64(ctx[i].raw_len)
+            out.push_str("B) ")
+            push_safe_line(mut out, ctx[i].payload_text, max_line)
+        }
+        return
+    }
+
+    // 3. Fallback: trace_id lookup.
+    let traces = db.query_trace_by_id(detail_id, 5) catch { crimson.core.Error { .. } => [] }
+    if traces.is_empty() {
+        out.push_str("  (no error, batch, or trace matched '${sanitize_terminal_text(detail_id)}')\n")
+        return
+    }
+    for i in 0..traces.len() {
+        out.push_str("  #")
+        out.push_u64(traces[i].batch_seq)
+        out.push_str(" ")
+        push_safe_line(mut out, traces[i].payload_text, max_line)
+    }
+}
+
 /// Renders one ANSI frame of the Crimson terminal dashboard from a read-only `bsqlite` snapshot.
 /// Zero `ffi`: works identically on Windows, Linux, ARM64, and static musl builds.
-pub fn render_tui_frame(
+pub fn render_tui_frame_filtered(
     mut db: crimson.db.sqlite.SqliteDriver,
     view: TuiView,
+    flt: TuiFilter,
     clear_screen: bool,
 ) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
-    let out = std.bytes.Bytes.with_capacity(2048)
+    let eff_width = std.num.clamp(flt.width, 40u64, 200u64)
+    let line_cap = std.num.max(eff_width.saturating_sub(10), 28u64)
+    let out = std.bytes.Bytes.with_capacity(3072)
     if clear_screen {
         out.push_str("\x1b[2J\x1b[H")
     }
@@ -67,31 +309,50 @@ pub fn render_tui_frame(
         }
     }
     let incs = db.query_incidents(5) catch { crimson.core.Error { .. } => [] }
-    let errs = db.query_errors(5) catch { crimson.core.Error { .. } => [] }
+    let errs = crimson.server.query_errors_with_passed_on(mut db, 10, flt.service, flt.include_done) catch { crimson.core.Error { .. } => [] }
+    let rollups = db.query_rollups(40) catch { crimson.core.Error { .. } => [] }
+    let needle = extract_filter_needle(flt)
 
-    // Header banner (ANSI bold crimson)
+    // Header banner (ANSI bold crimson) + responsive 6-tab bar
     out.push_str("\x1b[1;31mCrimson ")
     out.push_str(crimson.version())
-    out.push_str("\x1b[0m  |  view: \x1b[1m")
-    out.push_str(tui_view_name(view))
-    out.push_str("\x1b[0m  |  engine: ")
+    out.push_str("\x1b[0m  |  ")
     out.push_str(crimson.db.DbBackend.engine_name())
-    out.push_str(" (")
+    out.push_str("(")
     out.push_str(mode)
-    out.push_str(")  |  batches: ")
+    out.push_str(")  |  b:")
     out.push_u64(batches)
-    out.push_str("  |  bytes: ")
+    out.push_str("  bytes:")
     out.push_u64(bytes)
-    out.push_str("  |  uptime: ")
+    out.push_str("  up:")
     out.push_u64(healthy)
     out.push_str("/")
     out.push_u64(uptime.len())
-    out.push_str("\n")
-    out.push_str("--------------------------------------------------------------------------------\n")
+    out.push_byte(10u8)
+    out.push_str(render_tui_tab_bar(view, eff_width))
+    out.push_byte(10u8)
+    let flt_desc = render_filter_summary(flt)
+    if !flt_desc.is_empty() {
+        out.push_str("filters: ")
+        push_safe_line(mut out, flt_desc, line_cap)
+    }
+    push_divider(mut out, eff_width)
+
+    if !flt.detail_id.is_empty() {
+        render_detail_panel(mut out, mut db, flt.detail_id, line_cap)
+        push_divider(mut out, eff_width)
+        out.push_str("actions: --resolve ID  --ignore ID  --reopen ID  --detail ''\n")
+        return std.bytes.Bytes.into_str(move out) catch {
+            std.Malformed { at } => fail crimson.core.Error.storage("TUI frame UTF-8 error at byte ${std.text.show(at)}")
+        }
+    }
 
     match view {
         .Overview => {
-            out.push_str("\x1b[1m[Uptime & Incidents]\x1b[0m\n")
+            out.push_str("\x1b[1m[Traffic & Latency]\x1b[0m\n")
+            render_rollup_charts(mut out, rollups.view_of(), eff_width.saturating_sub(26))
+
+            out.push_str("\n\x1b[1m[Uptime & Incidents]\x1b[0m\n")
             if uptime.is_empty() {
                 out.push_str("  (no checks recorded)\n")
             } else {
@@ -102,16 +363,16 @@ pub fn render_tui_frame(
                     out.push_str("  ")
                     out.push_str(badge)
                     out.push_str("  ")
-                    push_safe_line(mut out, c.check_id, 60)
+                    push_safe_line(mut out, c.check_id, line_cap)
                 }
             }
             if !incs.is_empty() {
                 out.push_str("  Recent incident: ")
-                push_safe_line(mut out, "${incs[0].source_id}: ${incs[0].summary}", 70)
+                push_safe_line(mut out, "${incs[0].source_id}: ${incs[0].summary}", line_cap)
             }
 
             out.push_str("\n\x1b[1m[Recent Logs]\x1b[0m\n")
-            let logs = db.query_batches(.Some(.Logs), "", 5) catch { crimson.core.Error { .. } => [] }
+            let logs = db.query_batches(.Some(.Logs), needle, 5) catch { crimson.core.Error { .. } => [] }
             if logs.is_empty() {
                 out.push_str("  (no log batches)\n")
             } else {
@@ -119,12 +380,12 @@ pub fn render_tui_frame(
                     out.push_str("  #")
                     out.push_u64(logs[i].batch_seq)
                     out.push_str(" ")
-                    push_safe_line(mut out, logs[i].payload_text, 96)
+                    push_safe_line(mut out, logs[i].payload_text, line_cap)
                 }
             }
 
             out.push_str("\n\x1b[1m[Recent Spans]\x1b[0m\n")
-            let spans = db.query_batches(.Some(.Traces), "", 5) catch { crimson.core.Error { .. } => [] }
+            let spans = db.query_batches(.Some(.Traces), needle, 5) catch { crimson.core.Error { .. } => [] }
             if spans.is_empty() {
                 out.push_str("  (no trace batches)\n")
             } else {
@@ -132,47 +393,50 @@ pub fn render_tui_frame(
                     out.push_str("  #")
                     out.push_u64(spans[i].batch_seq)
                     out.push_str(" ")
-                    push_safe_line(mut out, spans[i].payload_text, 96)
+                    push_safe_line(mut out, spans[i].payload_text, line_cap)
                 }
             }
 
             out.push_str("\n\x1b[1m[Error Groups]\x1b[0m count=")
             out.push_u64(errs.len())
             out.push_byte(10u8)
-            for i in 0..errs.len() {
+            for i in 0..std.num.min(errs.len(), 5u64) {
                 out.push_str("  ")
-                push_safe_line(mut out, "${errs[i].service} [${errs[i].state}] x${std.text.show(errs[i].event_count)} ${errs[i].fingerprint}", 96)
+                render_error_line(mut out, errs[i], line_cap)
             }
         }
         .Logs => {
             out.push_str("\x1b[1m[Logs]\x1b[0m\n")
-            let logs = db.query_batches(.Some(.Logs), "", 25) catch { crimson.core.Error { .. } => [] }
+            let logs = db.query_batches(.Some(.Logs), needle, 25) catch { crimson.core.Error { .. } => [] }
             for i in 0..logs.len() {
                 out.push_str("  #")
                 out.push_u64(logs[i].batch_seq)
                 out.push_str(" (")
                 out.push_u64(logs[i].raw_len)
                 out.push_str("B) ")
-                push_safe_line(mut out, logs[i].payload_text, 120)
+                push_safe_line(mut out, logs[i].payload_text, line_cap)
             }
             if logs.is_empty() { out.push_str("  (no log batches)\n") }
         }
         .Spans => {
             out.push_str("\x1b[1m[Traces / Spans]\x1b[0m\n")
-            let spans = db.query_batches(.Some(.Traces), "", 25) catch { crimson.core.Error { .. } => [] }
+            render_rollup_charts(mut out, rollups.view_of(), eff_width.saturating_sub(26))
+            out.push_byte(10u8)
+            let spans = db.query_batches(.Some(.Traces), needle, 25) catch { crimson.core.Error { .. } => [] }
             for i in 0..spans.len() {
                 out.push_str("  #")
                 out.push_u64(spans[i].batch_seq)
                 out.push_str(" (")
                 out.push_u64(spans[i].raw_len)
                 out.push_str("B) ")
-                push_safe_line(mut out, spans[i].payload_text, 120)
+                push_safe_line(mut out, spans[i].payload_text, line_cap)
             }
             if spans.is_empty() { out.push_str("  (no trace batches)\n") }
         }
         .Services => {
             out.push_str("\x1b[1m[Services (batch_rollups)]\x1b[0m\n")
-            let svcs = crimson.server.query_services_json(mut db, "")?
+            render_rollup_charts(mut out, rollups.view_of(), eff_width.saturating_sub(26))
+            let svcs = crimson.server.query_services_json(mut db, flt.service)?
             push_safe_line(mut out, svcs, 1600)
         }
         .Uptime => {
@@ -183,11 +447,11 @@ pub fn render_tui_frame(
                 out.push_str("  ")
                 out.push_str(badge)
                 out.push_str(" ")
-                push_safe_line(mut out, "${c.check_id} fails=${std.text.show(c.consecutive_failures)} ok=${std.text.show(c.consecutive_successes)}", 100)
+                push_safe_line(mut out, "${c.check_id} fails=${std.text.show(c.consecutive_failures)} ok=${std.text.show(c.consecutive_successes)}", line_cap)
             }
             for i in 0..incs.len() {
                 out.push_str("  INC ")
-                push_safe_line(mut out, "${incs[i].source_id} ${incs[i].summary}", 100)
+                push_safe_line(mut out, "${incs[i].source_id} ${incs[i].summary}", line_cap)
             }
             if uptime.is_empty() { out.push_str("  (no checks recorded)\n") }
         }
@@ -195,29 +459,43 @@ pub fn render_tui_frame(
             out.push_str("\x1b[1m[Error Groups]\x1b[0m\n")
             for i in 0..errs.len() {
                 out.push_str("  ")
-                push_safe_line(mut out, "${errs[i].service} [${errs[i].state}] x${std.text.show(errs[i].event_count)} ${errs[i].fingerprint}", 110)
+                render_error_line(mut out, errs[i], line_cap)
             }
             if errs.is_empty() { out.push_str("  (no error groups)\n") }
         }
     }
-    out.push_str("--------------------------------------------------------------------------------\n")
-    out.push_str("views: --view overview|logs|spans|services|uptime|errors   --once   --refresh-ms MS\n")
-    out.to_str() catch {
+    push_divider(mut out, eff_width)
+    if eff_width < 72 {
+        out.push_str("--view --detail ID --width N --once\n")
+    } else {
+        out.push_str("flags: --view V  --detail ID  --service S  --env E  --level L  --text Q  --all  --resolve/--ignore/--reopen ID\n")
+    }
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { at } => fail crimson.core.Error.storage("TUI frame UTF-8 error at byte ${std.text.show(at)}")
     }
 }
 
+/// Backward-compatible wrapper rendering one ANSI dashboard frame with default filters.
+pub fn render_tui_frame(
+    mut db: crimson.db.sqlite.SqliteDriver,
+    view: TuiView,
+    clear_screen: bool,
+) -> str needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    render_tui_frame_filtered(mut db, view, TuiFilter.default(), clear_screen)?
+}
+
 /// Runs the pure-Blood live terminal dashboard (`crimson tui`).
-pub fn run_tui(
+pub fn run_tui_filtered(
     data_dir: str,
     view: TuiView,
+    flt: TuiFilter,
     once: bool,
     refresh_ms: u64,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_refresh = std.num.clamp(refresh_ms, 250u64, 60_000u64)
     loop {
         let frame = crimson.server.with_readonly_db(data_dir) { mut db =>
-            try { render_tui_frame(mut db, view, !once)? }
+            try { render_tui_frame_filtered(mut db, view, flt, !once)? }
         }?
         std.sys.Stdio.write_out(frame) catch {
             e => fail crimson.core.Error.transport("TUI stdout write failed: ${std.text.show(e)}")
@@ -229,11 +507,31 @@ pub fn run_tui(
     }
 }
 
-test "parse_tui_view maps all dashboard panels cleanly" {
+pub fn run_tui(
+    data_dir: str,
+    view: TuiView,
+    once: bool,
+    refresh_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, crimson.db.DbBackend } fails { crimson.core.Error } {
+    run_tui_filtered(data_dir, view, TuiFilter.default(), once, refresh_ms)?
+}
+
+test "parse_tui_view, sparklines, and narrow tab bar render cleanly" {
     assert parse_tui_view("logs") == .Logs
     assert parse_tui_view("traces") == .Spans
     assert parse_tui_view("services") == .Services
     assert parse_tui_view("uptime") == .Uptime
     assert parse_tui_view("errors") == .Errors
     assert parse_tui_view("unknown") == .Overview
+
+    let spark = render_sparkline([0, 2, 4, 8, 4], 5, [false, false, true, false, false])
+    assert spark.contains("|")
+    assert spark.contains("█")
+
+    let narrow = render_tui_tab_bar(.Errors, 50)
+    assert narrow.contains("1:ovr")
+    assert narrow.contains("[6:err]")
+    let wide = render_tui_tab_bar(.Services, 100)
+    assert wide.contains("1:overview")
+    assert wide.contains("[4:services]")
 }

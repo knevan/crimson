@@ -50,6 +50,8 @@ pub struct StoredErrorGroup {
     pub first_seen_ns: u64
     pub last_seen_ns: u64
     pub event_count: u64
+    pub sample_trace_id_hex: str = ""
+    pub passed_on: Vec<str> = []
 }
 
 /// Persisted alert state row (`alert_state`).
@@ -585,30 +587,212 @@ pub fn SqliteDriver.query_incidents(
     out
 }
 
-/// Queries recent `error_groups` rows.
-pub fn SqliteDriver.query_errors(
+priv fn trace_id_hex_from_cell(rows: crimson.db.SqlRows, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(c) => match c.as_blob() {
+            .Some(b) => if b.len() == 16 { std.enc.hex_str(b) } else { "" }
+            .None => match c.as_str() {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+        }
+        .None => ""
+    }
+}
+
+/// Inserts or updates an error group in `error_groups` (compatible with both SQLite and TursoDB).
+/// Transitions `resolved -> regressed` and `new -> open` on repeat occurrences.
+pub fn SqliteDriver.upsert_error_group(
+    mut d: SqliteDriver,
+    fingerprint: str,
+    service: str,
+    ts_ns: u64,
+    sample_trace_id_hex: str,
+) needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let find_params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.text(fingerprint)]
+    let existing = crimson.db.DbBackend.query_params(
+        d.handle,
+        "SELECT state, first_seen_ns, last_seen_ns, event_count, sample_trace_id FROM error_groups WHERE fingerprint = ?1",
+        find_params.view_of(),
+    )?
+    let state = "new"
+    let first_ns = ts_ns
+    let last_ns = ts_ns
+    let count: u64 = 1
+    let trace_val: crimson.db.SqlVal = match try crimson.core.TraceId.from_hex(sample_trace_id_hex) {
+        .Ok(tid) => crimson.db.SqlVal.Blob(tid.to_bytes())
+        .Err(_) => .Null
+    }
+    if existing.len() > 0 {
+        let prev_state = cell_str(existing, 0, 0)
+        state = if prev_state == "resolved" {
+            "regressed"
+        } else if prev_state == "new" {
+            "open"
+        } else {
+            prev_state
+        }
+        let prev_first = cell_u64(existing, 0, 1)
+        let prev_last = cell_u64(existing, 0, 2)
+        first_ns = if prev_first > 0 && prev_first < ts_ns { prev_first } else { ts_ns }
+        last_ns = if prev_last > ts_ns { prev_last } else { ts_ns }
+        count = cell_u64(existing, 0, 3) + 1
+        if trace_val.is_null() {
+            if existing.cell(0, 4) is .Some(prev_tid) {
+                if prev_tid.as_blob() is .Some(b) {
+                    trace_val = crimson.db.SqlVal.blob(b)
+                }
+            }
+        }
+    }
+    let params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.text(fingerprint)
+        crimson.db.SqlVal.text(service)
+        crimson.db.SqlVal.text(state)
+        crimson.db.SqlVal.Int(first_ns.to_i64())
+        crimson.db.SqlVal.Int(last_ns.to_i64())
+        crimson.db.SqlVal.Int(count.to_i64())
+        trace_val
+    ]
+    let _ = crimson.db.DbBackend.exec_params(
+        d.handle,
+        "INSERT OR REPLACE INTO error_groups (fingerprint, service, state, first_seen_ns, last_seen_ns, event_count, sample_trace_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params.view_of(),
+    )?
+}
+
+/// Updates an error group's lifecycle state (`open`, `resolved`, or `ignored`) by exact
+/// fingerprint or unique prefix. Returns the matched full fingerprint, or `None` if absent.
+pub fn SqliteDriver.update_error_state(
+    mut d: SqliteDriver,
+    fingerprint_prefix: str,
+    new_state: str,
+) -> Option<str> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let valid = new_state == "open" || new_state == "resolved" || new_state == "ignored"
+    if !valid {
+        fail crimson.core.Error.invalid_input("error state must be open, resolved, or ignored")
+    }
+    let pfx = fingerprint_prefix.trim()
+    if pfx.is_empty() {
+        fail crimson.core.Error.invalid_input("error fingerprint must not be empty")
+    }
+    let like_pat = "${pfx}%"
+    let find_params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.text(like_pat)]
+    let rows = crimson.db.DbBackend.query_params(
+        d.handle,
+        "SELECT fingerprint FROM error_groups WHERE fingerprint LIKE ?1 LIMIT 2",
+        find_params.view_of(),
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    if rows.len() > 1 {
+        fail crimson.core.Error.invalid_input("ambiguous error fingerprint prefix '${pfx}'")
+    }
+    let full_fp = cell_str(rows, 0, 0)
+    let upd_params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.text(new_state)
+        crimson.db.SqlVal.text(full_fp)
+    ]
+    let _ = crimson.db.DbBackend.exec_params(
+        d.handle,
+        "UPDATE error_groups SET state = ?1 WHERE fingerprint = ?2",
+        upd_params.view_of(),
+    )?
+    .Some(full_fp)
+}
+
+/// Queries recent `error_groups` rows with optional service filter and done-state visibility.
+pub fn SqliteDriver.query_errors_filtered(
     mut d: SqliteDriver,
     limit: u64,
+    service_filter: str,
+    include_done: bool,
 ) -> Vec<StoredErrorGroup> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
     let eff_limit = if limit == 0 { 50u64 } else { std.num.min(limit, 500u64) }
     let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.Int(eff_limit.to_i64())]
-    let rows = crimson.db.DbBackend.query_params(
-        d.handle,
-        "SELECT fingerprint, service, state, first_seen_ns, last_seen_ns, event_count FROM error_groups ORDER BY last_seen_ns DESC LIMIT ?1",
-        params.view_of(),
-    )?
+    let sql = if include_done {
+        "SELECT fingerprint, service, state, first_seen_ns, last_seen_ns, event_count, sample_trace_id FROM error_groups ORDER BY last_seen_ns DESC LIMIT ?1"
+    } else {
+        "SELECT fingerprint, service, state, first_seen_ns, last_seen_ns, event_count, sample_trace_id FROM error_groups WHERE state != 'resolved' AND state != 'ignored' ORDER BY last_seen_ns DESC LIMIT ?1"
+    }
+    let rows = crimson.db.DbBackend.query_params(d.handle, sql, params.view_of())?
     let out = Vec.new<StoredErrorGroup>()
     for i in 0..rows.len() {
+        let svc = cell_str(rows, i, 1)
+        if !service_filter.is_empty() && svc != service_filter {
+            continue
+        }
         out.push(StoredErrorGroup {
             fingerprint: cell_str(rows, i, 0)
-            service: cell_str(rows, i, 1)
+            service: svc
             state: cell_str(rows, i, 2)
             first_seen_ns: cell_u64(rows, i, 3)
             last_seen_ns: cell_u64(rows, i, 4)
             event_count: cell_u64(rows, i, 5)
+            sample_trace_id_hex: trace_id_hex_from_cell(rows, i, 6)
+            passed_on: []
         })
     }
     out
+}
+
+/// Queries recent `error_groups` rows (active + done).
+pub fn SqliteDriver.query_errors(
+    mut d: SqliteDriver,
+    limit: u64,
+) -> Vec<StoredErrorGroup> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    d.query_errors_filtered(limit, "", true)?
+}
+
+/// Looks up one error group by exact fingerprint or unique prefix.
+pub fn SqliteDriver.query_error_by_prefix(
+    mut d: SqliteDriver,
+    prefix: str,
+) -> Option<StoredErrorGroup> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let pfx = prefix.trim()
+    if pfx.is_empty() {
+        return .None
+    }
+    let params: Vec<crimson.db.SqlVal> = [crimson.db.SqlVal.text("${pfx}%")]
+    let rows = crimson.db.DbBackend.query_params(
+        d.handle,
+        "SELECT fingerprint, service, state, first_seen_ns, last_seen_ns, event_count, sample_trace_id FROM error_groups WHERE fingerprint LIKE ?1 LIMIT 1",
+        params.view_of(),
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(StoredErrorGroup {
+        fingerprint: cell_str(rows, 0, 0)
+        service: cell_str(rows, 0, 1)
+        state: cell_str(rows, 0, 2)
+        first_seen_ns: cell_u64(rows, 0, 3)
+        last_seen_ns: cell_u64(rows, 0, 4)
+        event_count: cell_u64(rows, 0, 5)
+        sample_trace_id_hex: trace_id_hex_from_cell(rows, 0, 6)
+        passed_on: []
+    })
+}
+
+/// Fetches surrounding context batches (`target_seq - radius` .. `target_seq + radius`) for detail views.
+pub fn SqliteDriver.query_batch_context(
+    mut d: SqliteDriver,
+    target_seq: u64,
+    radius: u64,
+) -> Vec<StoredBatch> needs { crimson.db.DbBackend } fails { crimson.core.Error } {
+    let lo = target_seq.saturating_sub(radius)
+    let hi = target_seq + radius
+    let params: Vec<crimson.db.SqlVal> = [
+        crimson.db.SqlVal.Int(lo.to_i64())
+        crimson.db.SqlVal.Int(hi.to_i64())
+    ]
+    let rows = crimson.db.DbBackend.query_params(
+        d.handle,
+        "SELECT node_instance_id, batch_seq, day_key, signal, compression, raw_len, payload FROM telemetry_batches WHERE batch_seq >= ?1 AND batch_seq <= ?2 ORDER BY batch_seq ASC LIMIT 25",
+        params.view_of(),
+    )?
+    decode_batch_rows(rows, "", 25)
 }
 
 /// Persists or updates an alert rule state row in `alert_state`.
@@ -913,6 +1097,17 @@ test "bsqlite live queries persist rollups atomically, prune retention, track up
                 })?
                 assert d.query_uptime()?.len() == 1
                 assert d.query_incidents(10)?.len() == 1
+
+                d.upsert_error_group("aabbccdd11223344", "payments", 1000, "0123456789abcdef0011223344556677")?
+                d.upsert_error_group("eeff001122334455", "gateway", 2000, "0123456789abcdef0011223344556677")?
+                assert d.query_errors(10)?.len() == 2
+                let resolved_fp = d.update_error_state("aabbccdd", "resolved")?
+                assert resolved_fp == .Some("aabbccdd11223344")
+                assert d.query_errors_filtered(10, "", false)?.len() == 1
+                d.upsert_error_group("aabbccdd11223344", "payments", 3000, "")?
+                let reopened = d.query_error_by_prefix("aabbccdd")?
+                assert reopened is .Some(g) && g.state == "regressed" && g.event_count == 2
+                assert d.query_batch_context(2, 1)?.len() >= 1
 
                 let sql_ok = d.run_readonly_sql_json("SELECT COUNT(*) FROM telemetry_batches", 10)?
                 assert sql_ok.contains("[2]")
