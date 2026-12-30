@@ -2,6 +2,33 @@
 
 All numbers below were measured directly from real Crimson builds and container runs—zero extrapolated or fabricated figures.
 
+## `v0.2.0` Pre-Release Local Full-Server Benchmark (`blood 0.0.27`, Windows x86-64)
+
+Measured locally on Windows 11 x86-64 (AMD Ryzen 5 8645HS, 12 logical processors, `blood 0.0.27 #7bcb4607`, `--release --opt 3 --lto full`, `bsqlite` WAL, `9,433,600` B / `9.00 MiB`, `8` client threads, `512 items/req`, **`0` dropped / `0` flush errors** across every run):
+
+| Workload | Shards | Throughput | Elapsed | Disk / item | Idle RSS | Peak RSS |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| **Spans JSON (`500,224`)** | 1 | **562,543 spans/s** | `0.889 s` | **19.95 B** | `9.45 MiB` | **`16.46 MiB`** |
+| **Spans JSON (`500,224`)** | auto (`12`) | **1,587,472 spans/s** | `0.315 s` | **17.68 B** | `12.06 MiB` | **`27.21 MiB`** |
+| **Spans Protobuf (`500,224`)** | 1 | **1,629,061 spans/s** | `0.307 s` | **16.17 B** | `9.45 MiB` | **`17.49 MiB`** |
+| **Spans Protobuf (`500,224`)** | auto (`12`) | **2,027,134 spans/s** | `0.247 s` | **16.85 B** | `11.91 MiB` | **`24.33 MiB`** |
+| **Logs JSON (`204,800`)** | auto (`12`) | **1,304,653 logs/s** | `0.157 s` | **6.10 B** | `11.93 MiB` | **`24.28 MiB`** |
+| **Steady `1,000 spans/s` (`5 s`)** | auto | `1,000 spans/s` | `5.0 s` | — | — | **`15.48 MiB`** |
+| **`64×4.2 MiB` Flood (`256/256` HTTP `413`)** | auto | `256/256` rejected | — | — | — | **`15.77 MiB`** |
+
+End-to-end read latency (`crimson web`, `500,224` spans, median of 5 requests; `web` Peak RSS `22.12–22.48 MiB`):
+- `/api/services`: `1.40 ms` (1-shard dataset) / `1.63 ms` (auto dataset)
+- `/api/deploys`: `1.38 ms` / `1.50 ms`
+- `/api/traces/00000000000000010000000000000001`: `1.33 ms` / `15.40 ms`
+- `/api/errors`: `1.15 ms` / `11.59 ms`
+- `/api/spans?limit=50`: `15.17 ms` / `15.30 ms`
+- `/api/spans?limit=50&q=nonexistent_xyz_999`: `15.24 ms` / `1.02 ms`
+- CLI cold `crimson services`: `37.14–41.27 ms`
+
+Microbenchmark added for strict config validation (`blood bench -k bench_config_parse_validate --samples 15`, `-O3`): **`6,334.6 ns/iter` median** (`7,583.7 ns` p95, `3.9 MiB` Peak RSS).
+
+> **Note on Devour `v0.1.3` comparison:** A same-machine head-to-head run against Devour `v0.1.3` could not be executed locally because `D:\blood\devour\blood\workspace.blood` requires Blood `0.0.26` syntax (`Grant needs a field 'source'` under `blood 0.0.27 #7bcb4607`), no `0.0.26` toolchain is installed locally, and Devour publishes Linux binaries only. Reference numbers published by Devour `v0.1.3` (**different machine/OS: Intel Core i3-1315U, Ubuntu 26.10, `6.32–7.39 MB` binary**) report `603k spans/s` JSON / `1.316M spans/s` Protobuf, `49 B/span` disk, `10–21 MiB` normal RSS (`87 MiB` on `64×4 MiB` flood), and `1.6–6.7 ms` `web` read latency. Crimson's `15.77 MiB` flood Peak RSS comes from rejecting oversized `Content-Length` inside `check_head` before buffering the body into RAM.
+
 ## Release Platform Matrix (`bsqlite` default, latest CI Run `52569871845`)
 
 Workflow: [../.github/workflows/benchmark.yml](../.github/workflows/benchmark.yml) (`workflow_dispatch`, `blood 0.0.26`, `bsqlite` WAL, auto-sharded `shards: 4` on GitHub Actions runners, Python `http.client` 8 threads × 128 spans/req = **`256,000` spans**, i.e., `2,000` batched HTTP requests).

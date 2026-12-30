@@ -96,19 +96,31 @@ priv fn check_unique_id(mut seen: Set<str>, id: str, section: str) fails { crims
     let _ = seen.insert(id.clone())
 }
 
+pub const MAX_CONFIG_BODY_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_CONFIG_MEMORY_BUDGET_BYTES: u64 = 16 * 1024 * 1024 * 1024
+pub const MAX_CONFIG_CONNECTIONS: u32 = 65_536
+pub const MAX_CONFIG_BATCH_ITEMS: u32 = 16_384
+pub const MAX_CONFIG_RETENTION_DAYS: u32 = 36_500
+pub const MAX_CONFIG_INTERVAL_MS: u64 = 86_400_000
+pub const MAX_CONFIG_THRESHOLD_COUNT: u32 = 1_000
+pub const MAX_CONFIG_WINDOW_SECONDS: u64 = 2_592_000
+
 pub fn Config.validate(c: Config) fails { crimson.core.Error } {
-    if c.pipeline.max_body_bytes == 0 {
-        fail crimson.core.Error.invalid_config("pipeline.max_body_bytes must be > 0")
+    if c.pipeline.max_body_bytes == 0 || c.pipeline.max_body_bytes > MAX_CONFIG_BODY_BYTES {
+        fail crimson.core.Error.invalid_config("pipeline.max_body_bytes must be in 1..=${std.text.show(MAX_CONFIG_BODY_BYTES)}")
     }
-    if c.pipeline.memory_budget_bytes < c.pipeline.max_body_bytes * 2 {
-        fail crimson.core.Error.invalid_config("pipeline.memory_budget_bytes must be at least 2x max_body_bytes")
+    if c.pipeline.memory_budget_bytes < c.pipeline.max_body_bytes * 2 || c.pipeline.memory_budget_bytes > MAX_CONFIG_MEMORY_BUDGET_BYTES {
+        fail crimson.core.Error.invalid_config("pipeline.memory_budget_bytes must be at least 2x max_body_bytes and <= ${std.text.show(MAX_CONFIG_MEMORY_BUDGET_BYTES)}")
     }
-    if c.pipeline.max_connections == 0 || c.pipeline.batch_max_items == 0 {
-        fail crimson.core.Error.invalid_config("pipeline.max_connections and batch_max_items must be > 0")
+    if c.pipeline.max_connections == 0 || c.pipeline.max_connections > MAX_CONFIG_CONNECTIONS {
+        fail crimson.core.Error.invalid_config("pipeline.max_connections must be in 1..=${std.text.show(MAX_CONFIG_CONNECTIONS)}")
+    }
+    if c.pipeline.batch_max_items == 0 || c.pipeline.batch_max_items > MAX_CONFIG_BATCH_ITEMS {
+        fail crimson.core.Error.invalid_config("pipeline.batch_max_items must be in 1..=${std.text.show(MAX_CONFIG_BATCH_ITEMS)}")
     }
     if c.retention_days is .Some(days) {
-        if days == 0 {
-            fail crimson.core.Error.invalid_config("retention_days must be >= 1 when set")
+        if days == 0 || days > MAX_CONFIG_RETENTION_DAYS {
+            fail crimson.core.Error.invalid_config("retention_days must be in 1..=${std.text.show(MAX_CONFIG_RETENTION_DAYS)} when set")
         }
     }
     c.db.validate()?
@@ -120,14 +132,14 @@ pub fn Config.validate(c: Config) fails { crimson.core.Error } {
         if u.target.trim().is_empty() {
             fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: target must not be empty")
         }
-        if u.interval_ms == 0 || u.timeout_ms == 0 {
-            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: interval_ms and timeout_ms must be > 0")
+        if u.interval_ms == 0 || u.interval_ms > MAX_CONFIG_INTERVAL_MS || u.timeout_ms == 0 {
+            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: interval_ms must be in 1..=${std.text.show(MAX_CONFIG_INTERVAL_MS)} and timeout_ms > 0")
         }
         if u.timeout_ms > u.interval_ms {
             fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: timeout_ms must be <= interval_ms")
         }
-        if u.fail_threshold == 0 || u.recover_threshold == 0 {
-            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: fail_threshold and recover_threshold must be >= 1")
+        if u.fail_threshold == 0 || u.fail_threshold > MAX_CONFIG_THRESHOLD_COUNT || u.recover_threshold == 0 || u.recover_threshold > MAX_CONFIG_THRESHOLD_COUNT {
+            fail crimson.core.Error.invalid_config("uptime_checks.${u.id}: fail_threshold and recover_threshold must be in 1..=${std.text.show(MAX_CONFIG_THRESHOLD_COUNT)}")
         }
     }
 
@@ -138,8 +150,11 @@ pub fn Config.validate(c: Config) fails { crimson.core.Error } {
         if r.service.trim().is_empty() || r.metric.trim().is_empty() {
             fail crimson.core.Error.invalid_config("alert_rules.${r.id}: service and metric must not be empty")
         }
-        if r.window_seconds == 0 {
-            fail crimson.core.Error.invalid_config("alert_rules.${r.id}: window_seconds must be > 0")
+        if r.window_seconds == 0 || r.window_seconds > MAX_CONFIG_WINDOW_SECONDS {
+            fail crimson.core.Error.invalid_config("alert_rules.${r.id}: window_seconds must be in 1..=${std.text.show(MAX_CONFIG_WINDOW_SECONDS)}")
+        }
+        if !(r.threshold == r.threshold) || r.threshold > 1e18 || r.threshold < -1e18 {
+            fail crimson.core.Error.invalid_config("alert_rules.${r.id}: threshold must be a finite bounded number")
         }
     }
 
@@ -150,8 +165,8 @@ pub fn Config.validate(c: Config) fails { crimson.core.Error } {
         if t.url.trim().is_empty() {
             fail crimson.core.Error.invalid_config("scrape_targets.${t.id}: url must not be empty")
         }
-        if t.interval_ms == 0 || t.timeout_ms == 0 {
-            fail crimson.core.Error.invalid_config("scrape_targets.${t.id}: interval_ms and timeout_ms must be > 0")
+        if t.interval_ms == 0 || t.interval_ms > MAX_CONFIG_INTERVAL_MS || t.timeout_ms == 0 {
+            fail crimson.core.Error.invalid_config("scrape_targets.${t.id}: interval_ms must be in 1..=${std.text.show(MAX_CONFIG_INTERVAL_MS)} and timeout_ms > 0")
         }
         if t.timeout_ms > t.interval_ms {
             fail crimson.core.Error.invalid_config("scrape_targets.${t.id}: timeout_ms must be <= interval_ms")

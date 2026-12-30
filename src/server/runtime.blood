@@ -1198,6 +1198,89 @@ priv fn parse_ipv4_host_u32(host: str) -> u32 fails { crimson.core.Error } {
     (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
 }
 
+priv struct PendingErrorGroup {
+    fingerprint: str
+    service: str
+    ts_ns: u64
+    sample_trace_id_hex: str
+}
+
+priv const MAX_ERROR_GROUPS_PER_FLUSH: u64 = 64
+
+priv fn find_sample_trace_hex(
+    indices: [crimson.db.BatchIndexEntry],
+    node_id: str,
+    batch_seq: u64,
+) -> str {
+    for i in 0..indices.len() {
+        let e = indices[i]
+        if e.batch_seq == batch_seq && e.node_instance_id == node_id && !e.trace_ids.is_empty() {
+            return e.trace_ids[0].to_hex()
+        }
+    }
+    ""
+}
+
+/// Extracts deduplicated error groups from a pending flush chunk with zero payload decompression.
+/// Allocates nothing when the chunk contains no error batches.
+priv fn collect_error_groups_from_flush(
+    batches: [crimson.db.TelemetryBatch],
+    indices: [crimson.db.BatchIndexEntry],
+) -> Vec<PendingErrorGroup> {
+    let out: Vec<PendingErrorGroup> = []
+    for i in 0..batches.len() {
+        let b = batches[i]
+        if b.signal == .Metrics {
+            continue
+        }
+        let is_err_sev = match b.rollup.max_severity {
+            .Error | .Fatal => true
+            _ => false
+        }
+        let has_red_err = !b.rollup.red.is_empty() && b.rollup.red[0].counts.errors > 0
+        if !is_err_sev && !has_red_err {
+            continue
+        }
+        let svc = if !b.rollup.red.is_empty() && !b.rollup.red[0].service.is_empty() {
+            b.rollup.red[0].service.clone()
+        } else {
+            "unknown"
+        }
+        let sig_label = if b.signal == .Logs { "logs" } else { "traces" }
+        let sev_label = match b.rollup.max_severity {
+            .Fatal => "fatal"
+            .Error => "error"
+            _ => "err"
+        }
+        let seed = "${svc}|${sig_label}|${sev_label}"
+        let fp = std.enc.hex_str(std.crypto.sha256(seed))[0..16].clone()
+        let trace_hex = find_sample_trace_hex(indices, b.id.node_instance_id, b.id.batch_seq.value)
+        let ts_ns = b.rollup.min_received_ns.raw
+        let found = false
+        for j in 0..out.len() {
+            if out[j].fingerprint == fp {
+                if ts_ns < out[j].ts_ns {
+                    out[j].ts_ns = ts_ns
+                }
+                if out[j].sample_trace_id_hex.is_empty() && !trace_hex.is_empty() {
+                    out[j].sample_trace_id_hex = trace_hex.clone()
+                }
+                found = true
+                break
+            }
+        }
+        if !found && out.len() < MAX_ERROR_GROUPS_PER_FLUSH {
+            out.push(PendingErrorGroup {
+                fingerprint: fp
+                service: svc
+                ts_ns: ts_ns
+                sample_trace_id_hex: trace_hex
+            })
+        }
+    }
+    out
+}
+
 priv fn flush_pending_to_db(
     mut db: crimson.db.sqlite.SqliteDriver,
     mut pending: Vec<crimson.db.TelemetryBatch>,
@@ -1214,6 +1297,7 @@ priv fn flush_pending_to_db(
     for i in 0..pending_len {
         payload_bytes += pending[i].payload.len()
     }
+    let err_groups = collect_error_groups_from_flush(pending.view_of(), pending_idx.view_of())
     let write_res = try db.write_batches_atomic_drain(mut pending, mut pending_idx)
     match write_res {
         .Ok(outcome) => {
@@ -1227,6 +1311,14 @@ priv fn flush_pending_to_db(
                         std.sync.Shared.with(flushed_bytes) { a => a.store(exact_b, .Release) }
                     }
                     .Err(_) => {}
+                }
+            }
+            if outcome.inserted > 0 && !err_groups.is_empty() {
+                for g in 0..err_groups.len() {
+                    let eg = err_groups[g]
+                    db.upsert_error_group(eg.fingerprint, eg.service, eg.ts_ns, eg.sample_trace_id_hex) catch {
+                        crimson.core.Error { .. } => { add_shared_u64(flush_errors, 1) }
+                    }
                 }
             }
             outcome.inserted > 0
@@ -2637,4 +2729,129 @@ pub fn run_mcp_stdio(
         }
     }
     crimson.db.sqlite.SqliteDriver.close(move db)
+}
+
+test "collect_error_groups_from_flush deduplicates error batches and attaches trace IDs for passed_on" {
+    let tid = crimson.core.TraceId.from_hex("0123456789abcdef0011223344556677")?
+    let day = crimson.core.DayKey.from_ymd_strict(2026, 12, 30)?
+    let ok_batch = crimson.db.TelemetryBatch {
+        id: crimson.db.BatchId { node_instance_id: "n1", batch_seq: crimson.core.BatchSeq { value: 1 } }
+        day: day
+        signal: .Logs
+        schema_version: 1
+        compression: .None
+        payload: std.bytes.of_str("info ok")
+        raw_len: 7
+        rollup: crimson.db.BatchRollup.empty(crimson.core.TimestampNs { raw: 100 })
+        trace_filter_bytes: []
+    }
+    let pay_err = crimson.db.TelemetryBatch {
+        id: crimson.db.BatchId { node_instance_id: "n1", batch_seq: crimson.core.BatchSeq { value: 2 } }
+        day: day
+        signal: .Traces
+        schema_version: 1
+        compression: .None
+        payload: std.bytes.of_str("pay error")
+        raw_len: 9
+        rollup: crimson.db.BatchRollup {
+            min_received_ns: crimson.core.TimestampNs { raw: 200 }
+            max_received_ns: crimson.core.TimestampNs { raw: 200 }
+            max_severity: .Error
+            max_span_duration_ns: 0
+            red: [crimson.db.ServiceRollup {
+                service: "payments"
+                environment: ""
+                version: ""
+                counts: crimson.db.RedCounts { requests: 1, errors: 1, total_duration_ns: 0, max_duration_ns: 0 }
+            }]
+            latency_kll_bytes: []
+        }
+        trace_filter_bytes: []
+    }
+    let pay_err_dup = crimson.db.TelemetryBatch {
+        id: crimson.db.BatchId { node_instance_id: "n1", batch_seq: crimson.core.BatchSeq { value: 3 } }
+        day: day
+        signal: .Traces
+        schema_version: 1
+        compression: .None
+        payload: std.bytes.of_str("pay error 2")
+        raw_len: 11
+        rollup: crimson.db.BatchRollup {
+            min_received_ns: crimson.core.TimestampNs { raw: 250 }
+            max_received_ns: crimson.core.TimestampNs { raw: 250 }
+            max_severity: .Error
+            max_span_duration_ns: 0
+            red: [crimson.db.ServiceRollup {
+                service: "payments"
+                environment: ""
+                version: ""
+                counts: crimson.db.RedCounts { requests: 1, errors: 1, total_duration_ns: 0, max_duration_ns: 0 }
+            }]
+            latency_kll_bytes: []
+        }
+        trace_filter_bytes: []
+    }
+    let gw_err = crimson.db.TelemetryBatch {
+        id: crimson.db.BatchId { node_instance_id: "n1", batch_seq: crimson.core.BatchSeq { value: 4 } }
+        day: day
+        signal: .Traces
+        schema_version: 1
+        compression: .None
+        payload: std.bytes.of_str("gw error")
+        raw_len: 8
+        rollup: crimson.db.BatchRollup {
+            min_received_ns: crimson.core.TimestampNs { raw: 300 }
+            max_received_ns: crimson.core.TimestampNs { raw: 300 }
+            max_severity: .Error
+            max_span_duration_ns: 0
+            red: [crimson.db.ServiceRollup {
+                service: "gateway"
+                environment: ""
+                version: ""
+                counts: crimson.db.RedCounts { requests: 1, errors: 1, total_duration_ns: 0, max_duration_ns: 0 }
+            }]
+            latency_kll_bytes: []
+        }
+        trace_filter_bytes: []
+    }
+    let indices: Vec<crimson.db.BatchIndexEntry> = [
+        crimson.db.BatchIndexEntry { day: day, node_instance_id: "n1", batch_seq: 2, trace_ids: [tid], tokens: [] }
+        crimson.db.BatchIndexEntry { day: day, node_instance_id: "n1", batch_seq: 4, trace_ids: [tid], tokens: [] }
+    ]
+    let groups = collect_error_groups_from_flush([ok_batch, pay_err, pay_err_dup, gw_err], indices.view_of())
+    assert groups.len() == 2
+    assert groups[0].service == "payments"
+    assert groups[0].ts_ns == 200
+    assert groups[0].sample_trace_id_hex == "0123456789abcdef0011223344556677"
+    assert groups[1].service == "gateway"
+    assert groups[1].sample_trace_id_hex == "0123456789abcdef0011223344556677"
+
+    // Also verify end-to-end persistence and passed_on lookup via DbBackend.
+    provide { std.sys.Host } {
+        provide { crimson.db.sqlite.BsqliteBackend } {
+            let td = std.r#test.TempDir.with_prefix("crimson-errgrp-")?
+            defer { td.close_quiet() }
+            let db_path = td.join("crimson.db")?
+            let db = crimson.db.sqlite.SqliteDriver.open(db_path, 5000)?
+            let res = try {
+                for g in 0..groups.len() {
+                    let eg = groups[g]
+                    db.upsert_error_group(eg.fingerprint, eg.service, eg.ts_ns, eg.sample_trace_id_hex)?
+                }
+                let loaded = query_errors_with_passed_on(mut db, 10, "", true)?
+                assert loaded.len() == 2
+                let found_pay = false
+                for i in 0..loaded.len() {
+                    if loaded[i].service == "payments" {
+                        found_pay = true
+                        assert loaded[i].passed_on.len() == 1
+                        assert loaded[i].passed_on[0] == "gateway"
+                    }
+                }
+                assert found_pay
+            }
+            crimson.db.sqlite.SqliteDriver.close(move db)
+            res?
+        }
+    }
 }

@@ -4,6 +4,50 @@ priv fn cfg_err(source: str, path: str, detail: str) -> crimson.core.Error {
     crimson.core.Error.invalid_config("${source}: ${path}: ${detail}")
 }
 
+priv fn check_dup_key(mut seen: Set<str>, key: str, source: str, path: str) fails { crimson.core.Error } {
+    if seen.contains(key) {
+        fail cfg_err(source, path, "duplicate configuration key")
+    }
+    let _ = seen.insert(key.clone())
+}
+
+/// Annotates an error message with the 1-indexed line number where `key` appears in `toml_text`.
+priv fn find_key_line(toml_text: str, key: str) -> u64 {
+    if key.is_empty() {
+        return 0
+    }
+    let lines = toml_text.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with(key) {
+            let after = trimmed[key.len()..trimmed.len()].trim()
+            if after.starts_with("=") || after.is_empty() {
+                return i + 1
+            }
+        }
+    }
+    0
+}
+
+priv fn annotate_err_line(toml_text: str, source: str, err: crimson.core.Error) -> crimson.core.Error {
+    let prefix = "${source}: "
+    if !err.message.starts_with(prefix) {
+        return err.clone()
+    }
+    let rest = err.message[prefix.len()..err.message.len()].clone()
+    let .Ok(col) = try rest.find(":") else { return err.clone() }
+    let path = rest[0..col].clone()
+    let leaf = match try path.find(".") {
+        .Ok(dot) => path[dot + 1..path.len()].clone()
+        .Err(_) => path.clone()
+    }
+    let line = find_key_line(toml_text, leaf)
+    if line == 0 {
+        return err.clone()
+    }
+    crimson.core.Error.invalid_config("${source}:${std.text.show(line)}: ${rest}")
+}
+
 priv fn table_entries(move v: toml.Value, source: str, path: str) -> Vec<toml.Entry> fails { crimson.core.Error } {
     match v {
         .Table { entries } => entries
@@ -107,10 +151,12 @@ priv fn parse_db_table(
     let sync_interval_ms: u64 = 0
     let request_timeout_ms: u64 = 5000
 
+    let seen = Set.new<str>()
     for i in 0..entries.len() {
         let k = entries[i].key.clone()
         let val = entries[i].value.clone()
         let path = "db.${k}"
+        check_dup_key(mut seen, k, source, path)?
         if k == "mode" {
             let raw = as_str(val, source, path)?
             if raw == "local" {
@@ -152,10 +198,12 @@ priv fn parse_db_table(
 priv fn parse_pipeline_table(move v: toml.Value, source: str) -> PipelineConfig fails { crimson.core.Error } {
     let entries = table_entries(move v, source, "pipeline")?
     let p = PipelineConfig.default()
+    let seen = Set.new<str>()
     for i in 0..entries.len() {
         let k = entries[i].key.clone()
         let val = entries[i].value.clone()
         let path = "pipeline.${k}"
+        check_dup_key(mut seen, k, source, path)?
         if k == "max_body_bytes" {
             p.max_body_bytes = as_u64(val, source, path)?
         } else if k == "memory_budget_bytes" {
@@ -196,10 +244,12 @@ priv fn parse_uptime_entry(
     let recover_threshold: u32 = 2
     let token_env = ""
 
+    let seen = Set.new<str>()
     for i in 0..entries.len() {
         let k = entries[i].key.clone()
         let val = entries[i].value.clone()
         let path = "${base}.${k}"
+        check_dup_key(mut seen, k, source, path)?
         if k == "id" {
             id = as_str(val, source, path)?
         } else if k == "target" {
@@ -244,10 +294,12 @@ priv fn parse_alert_rule_entry(
     let window_seconds: u64 = 300
     let enabled = true
 
+    let seen = Set.new<str>()
     for i in 0..entries.len() {
         let k = entries[i].key.clone()
         let val = entries[i].value.clone()
         let path = "${base}.${k}"
+        check_dup_key(mut seen, k, source, path)?
         if k == "id" {
             id = as_str(val, source, path)?
         } else if k == "service" {
@@ -289,10 +341,12 @@ priv fn parse_scrape_target_entry(
     let timeout_ms: u64 = 5000
     let token_env = ""
 
+    let seen = Set.new<str>()
     for i in 0..entries.len() {
         let k = entries[i].key.clone()
         let val = entries[i].value.clone()
         let path = "${base}.${k}"
+        check_dup_key(mut seen, k, source, path)?
         if k == "id" {
             id = as_str(val, source, path)?
         } else if k == "url" {
@@ -329,10 +383,12 @@ priv fn parse_quiet_hours_entry(
     let end_minute: u16 = 0
     let tz_offset: i16 = 0
 
+    let seen = Set.new<str>()
     for i in 0..entries.len() {
         let k = entries[i].key.clone()
         let val = entries[i].value.clone()
         let path = "${base}.${k}"
+        check_dup_key(mut seen, k, source, path)?
         if k == "id" {
             id = as_str(val, source, path)?
         } else if k == "start_minute" {
@@ -376,9 +432,13 @@ pub fn parse_config_with_dotenv(
     let cfg = Config.default_local("./data/crimson.db")
     let ingest_token_env = ""
 
+    let seen_root = Set.new<str>()
     for i in 0..entries.len() {
         let k = entries[i].key.clone()
         let val = entries[i].value.clone()
+        if (try check_dup_key(mut seen_root, k, source_name, k)) is .Err(e) {
+            fail annotate_err_line(toml_text, source_name, e)
+        }
         if k == "retention_days" {
             cfg.retention_days = .Some(as_u32(val, source_name, "retention_days")?)
         } else if k == "ingest_token_env" {
@@ -416,12 +476,14 @@ pub fn parse_config_with_dotenv(
             }
             cfg.quiet_hours = out
         } else {
-            fail cfg_err(source_name, k, "unknown configuration key")
+            fail annotate_err_line(toml_text, source_name, cfg_err(source_name, k, "unknown configuration key"))
         }
     }
 
     cfg.ingest_token = resolve_secret(env_snap, ingest_token_env)
-    cfg.validate()?
+    cfg.validate() catch {
+        e => fail annotate_err_line(toml_text, source_name, e)
+    }
     cfg
 }
 
@@ -525,4 +587,30 @@ max_bdy_bytes = 1024
     if res is .Err(e) {
         assert e.message.contains("pipeline.max_bdy_bytes")
     }
+}
+
+test "parse_config_with_dotenv rejects duplicate keys, unbounded limits, and reports line numbers" {
+    let dup_toml = """
+[pipeline]
+max_body_bytes = 1024
+max_body_bytes = 2048
+"""
+    assert (try parse_config_with_dotenv(dup_toml, "", "crimson.toml")).is_err()
+
+    let huge_toml = """
+[pipeline]
+max_connections = 999999
+"""
+    let hres = try parse_config_with_dotenv(huge_toml, "", "crimson.toml")
+    assert hres.is_err()
+    if hres is .Err(e) {
+        assert e.message.contains("max_connections")
+    }
+
+    let unk_toml = """
+retention_days = 7
+bogus_option = 42
+"""
+    let ures = try parse_config_with_dotenv(unk_toml, "", "crimson.toml")
+    assert ures is .Err(e) && e.message.contains("crimson.toml:2:")
 }

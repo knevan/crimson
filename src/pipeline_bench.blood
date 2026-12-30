@@ -121,3 +121,41 @@ pub fn bench_trace_bloom_lookup(mut b: std.perf.Bencher) -> u64 {
     }
     hits
 }
+
+pub fn bench_config_parse_validate(mut b: std.perf.Bencher) -> u64 {
+    let toml_src = """
+retention_days = 14
+[db]
+mode = "local"
+local_path = "./data/crimson.db"
+mvcc_enabled = true
+[pipeline]
+max_body_bytes = 4194304
+memory_budget_bytes = 33554432
+max_connections = 256
+batch_max_items = 64
+overflow = "reject"
+[[uptime_checks]]
+id = "api"
+target = "https://example.com/health"
+interval_ms = 10000
+timeout_ms = 2000
+fail_threshold = 2
+recover_threshold = 2
+[[alert_rules]]
+id = "err-rate"
+service = "api"
+metric = "error_rate"
+threshold = 0.05
+window_seconds = 60
+enabled = true
+"""
+    let ok_count: u64 = 0
+    while b.step() {
+        let res = try crimson.config.parse_config_with_dotenv(toml_src, "", "crimson.toml")
+        if res is .Ok(cfg) {
+            ok_count += cfg.uptime_checks.len() + cfg.alert_rules.len()
+        }
+    }
+    ok_count
+}
