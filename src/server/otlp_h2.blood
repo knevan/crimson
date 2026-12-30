@@ -181,7 +181,7 @@ priv fn grpc_on_headers(
         return
     }
     let ct_raw = find_h2_header(hview, "content-type")
-    if !http.h2.grpc_content_type(ct_raw, .AllowBaseSemiOws).is_grpc() {
+    if !http.h2.grpc_content_type(ct_raw).is_grpc() {
         match try s.h2.send_headers(id, [http.H2Field.new(b":status", b"415")], true, mut tx) {
             .Ok(()) => {}
             .Err(err) => grpc_note_h2_err(mut s, err)
@@ -224,6 +224,10 @@ priv fn grpc_on_headers(
     let gzip = match http.h2.grpc_encoding(enc_raw) {
         .Identity => false
         .Gzip => true
+        .Deflate | .Zstd => {
+            grpc_send_status(mut s, id, "12", "unsupported grpc-encoding", mut tx)
+            return
+        }
         .Unsupported => {
             if enc_raw.is_empty() {
                 false

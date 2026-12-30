@@ -378,7 +378,7 @@ pub fn SqliteDriver.query_batches(
                         params.push(crimson.db.SqlVal.Int(signal_to_i64(sig)))
                     }
                     sql_buf.push_str(" ORDER BY batch_seq DESC")
-                    if (try sql_buf.to_str()) is .Ok(qsql) {
+                    if (try std.bytes.Bytes.into_str(move sql_buf)) is .Ok(qsql) {
                         if (try crimson.db.DbBackend.query_params(d.handle, qsql, params.view_of())) is .Ok(crows) {
                             let hit = decode_batch_rows(crows, "", eff_limit)
                             if !hit.is_empty() {
@@ -672,7 +672,7 @@ pub fn SqliteDriver.run_readonly_sql_json(
     out.push_str(",\"truncated\":")
     out.push_str(if rows.len() > cap { "true" } else { "false" })
     out.push_byte(125u8)
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"rows\":[],\"count\":0,\"truncated\":false}"
     }
 }

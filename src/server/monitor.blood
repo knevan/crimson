@@ -225,8 +225,10 @@ pub fn run_http_probe_once(
         max_response_bytes: .Some(256 * 1024)
     }
     let res = provide { http.DnsLookup } {
-        provide { http.ClientFetch(fetch_cfg) } {
-            try http.Client.get(target_url, opts)
+        provide { tls.Unaudited } {
+            provide { http.ClientFetch(fetch_cfg) } {
+                try http.Client.get(target_url, opts)
+            }
         }
     }
     let t1 = std.sys.Clock.now() / 1_000_000
@@ -290,8 +292,10 @@ pub fn scrape_prom_target_once(
         max_response_bytes: .Some(crimson.probe.DEFAULT_SCRAPE_MAX_BYTES)
     }
     let res = provide { http.DnsLookup } {
-        provide { http.ClientFetch(fetch_cfg) } {
-            try http.Client.get(target_url, opts)
+        provide { tls.Unaudited } {
+            provide { http.ClientFetch(fetch_cfg) } {
+                try http.Client.get(target_url, opts)
+            }
         }
     }
     let t1 = std.sys.Clock.now() / 1_000_000
@@ -334,8 +338,10 @@ pub fn dispatch_outbox_http_once(
         max_response_bytes: .Some(65_536)
     }
     let res = provide { http.DnsLookup } {
-        provide { http.ClientFetch(fetch_cfg) } {
-            try http.Client.post(url, .Json { data: payload }, opts)
+        provide { tls.Unaudited } {
+            provide { http.ClientFetch(fetch_cfg) } {
+                try http.Client.post(url, .Json { data: payload }, opts)
+            }
         }
     }
     match res {

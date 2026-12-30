@@ -109,7 +109,7 @@ priv fn encode_red_json(red: [crimson.db.ServiceRollup]) -> str {
         out.push_byte(125u8)
     }
     out.push_byte(93u8)
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "[]"
     }
 }
@@ -361,7 +361,7 @@ priv fn bsqlite_open_rw(path: str, busy_timeout_ms: u64) -> u64 needs { std.sys.
 
     let full_buf = std.bytes.Bytes.with_capacity(INSERT_BATCH_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 36)
     build_multi_insert_sql(mut full_buf, MAX_MULTI_INSERT_ROWS)
-    let insert_sql_full = match try full_buf.to_str() {
+    let insert_sql_full = match try std.bytes.Bytes.into_str(move full_buf) {
         .Ok(s) => s
         .Err(_) => {
             bsqlite.Database.close(move db)
@@ -370,7 +370,7 @@ priv fn bsqlite_open_rw(path: str, busy_timeout_ms: u64) -> u64 needs { std.sys.
     }
     let rollup_buf = std.bytes.Bytes.with_capacity(INSERT_ROLLUP_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 36)
     build_multi_insert_sql_with_prefix(mut rollup_buf, INSERT_ROLLUP_PREFIX, MAX_MULTI_INSERT_ROWS)
-    let rollup_sql_full = match try rollup_buf.to_str() {
+    let rollup_sql_full = match try std.bytes.Bytes.into_str(move rollup_buf) {
         .Ok(s) => s
         .Err(_) => {
             bsqlite.Database.close(move db)
@@ -380,7 +380,7 @@ priv fn bsqlite_open_rw(path: str, busy_timeout_ms: u64) -> u64 needs { std.sys.
 
     let trace_buf = std.bytes.Bytes.with_capacity(INSERT_TRACE_PREFIX.len() + MAX_MULTI_INSERT_ROWS * 18)
     build_multi_insert_sql_cols(mut trace_buf, INSERT_TRACE_PREFIX, MAX_MULTI_INSERT_ROWS, COLS_PER_TRACE)
-    let trace_sql_full = match try trace_buf.to_str() {
+    let trace_sql_full = match try std.bytes.Bytes.into_str(move trace_buf) {
         .Ok(s) => s
         .Err(_) => {
             bsqlite.Database.close(move db)

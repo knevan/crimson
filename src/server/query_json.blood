@@ -57,7 +57,7 @@ pub fn format_batches_json(batches: [crimson.db.sqlite.StoredBatch], max_payload
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"count\":0,\"items\":[]}"
     }
 }
@@ -141,7 +141,7 @@ pub fn query_services_json(
         }
     }
     out.push_str("]}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"rollup_count\":0,\"services\":[]}"
     }
 }
@@ -175,7 +175,7 @@ pub fn query_patterns_json(
         }
     }
     out.push_str("]}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"pattern_count\":0,\"patterns\":[]}"
     }
 }
@@ -208,7 +208,7 @@ pub fn query_errors_json(
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"count\":0,\"errors\":[]}"
     }
 }
@@ -260,7 +260,7 @@ pub fn query_uptime_json(
         out.push_byte(125u8)
     }
     out.push_str("]}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"checks\":[],\"incidents\":[]}"
     }
 }
@@ -293,7 +293,7 @@ pub fn query_slo_json(
     out.push_str(",\"batches_persisted\":")
     out.push_u64(batches)
     out.push_byte(125u8)
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"total_checks\":0,\"healthy_checks\":0,\"availability\":1.0}"
     }
 }
@@ -308,7 +308,7 @@ pub fn query_deploys_json(
     out.push_str("{\"rollups_scanned\":")
     out.push_u64(rollups.len())
     out.push_str(",\"deploys\":[]}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"rollups_scanned\":0,\"deploys\":[]}"
     }
 }
@@ -332,7 +332,7 @@ pub fn query_export_ndjson(
         std.json.push_str_with(mut out, b.payload_text, std.json.PutStrOptions {})
         out.push_str("}\n")
     }
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { at } => fail crimson.core.Error.storage("export NDJSON UTF-8 error at byte ${std.text.show(at)}")
     }
 }
@@ -392,7 +392,7 @@ pub fn query_prom_matrix_json(
         emitted += 1
     }
     out.push_str("]}]}}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { at } => fail crimson.core.Error.storage("prom matrix UTF-8 error at byte ${std.text.show(at)}")
     }
 }
@@ -427,7 +427,7 @@ pub fn query_loki_streams_json(
         out.push_str("]}")
     }
     out.push_str("]}}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { at } => fail crimson.core.Error.storage("loki streams UTF-8 error at byte ${std.text.show(at)}")
     }
 }

@@ -466,7 +466,7 @@ priv fn url_decode_simple(raw: str) -> str {
             i += 1
         }
     }
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => raw.clone()
     }
 }
@@ -670,7 +670,7 @@ pub fn normalize_single_token(filter: str) -> Option<str> {
     if !has_alpha {
         return .None
     }
-    match try buf.to_str() {
+    match try std.bytes.Bytes.into_str(move buf) {
         .Ok(tok) => if is_boilerplate_token(tok) { .None } else { .Some(tok) }
         .Err(_) => .None
     }

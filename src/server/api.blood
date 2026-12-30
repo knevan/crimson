@@ -74,7 +74,7 @@ pub fn format_sse_event(event_name: str, id: Option<str>, json_data: str) -> str
         }
     }
     out.push_str("\n")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "event: error\ndata: {}\n\n"
     }
 }
@@ -89,7 +89,7 @@ pub fn format_prom_vector_json(metric_name: str, value: f64, timestamp_s: f64) -
     out.push_str(",")
     std.json.push_str_with(mut out, std.text.show(value), std.json.PutStrOptions {})
     out.push_str("]}]}}")
-    out.to_str() catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => "{\"status\":\"error\"}"
     }
 }
