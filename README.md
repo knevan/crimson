@@ -2,7 +2,7 @@
 
 **Single-binary observability, telemetry, uptime monitoring, and alerting engine.**
 
-No external database server, no JVM, and no container stack. Crimson ships as one self-contained executable written in [Blood](https://github.com/anomalyco/blood) that unifies telemetry ingestion, in-place secret redaction, analytics, uptime checks, alerting, and a read-only MCP server in a single process. Default builds are backed by pure-Blood **`bsqlite`** with zero native database dependencies, alongside an optional native **TursoDB** driver isolated under [turso/](turso/). On Linux, the release binary measures **7.63 MiB** (ARM64) and **8.62 MiB** (static x86-64 musl).
+No external database server, no JVM, and no container stack. Crimson ships as one self-contained executable written in [Blood](https://github.com/anomalyco/blood) that unifies telemetry ingestion, in-place secret redaction, analytics, uptime checks, alerting, and a read-only MCP server in a single process. Default builds are backed by pure-Blood **`bsqlite`** (zero native database dependencies), alongside prebuilt **TursoDB (`crimson-turso-*`, MVCC)** binaries isolated under [turso/](turso/). On Linux (Run `52668736415`, `--release --opt 3 --lto full`), default `bsqlite` binaries measure **7.7M** (ARM64) and **8.7M** (x86-64 glibc & static musl).
 
 [Releases](https://github.com/knevan/crimson/releases) · [Benchmarks](docs/benchmark.md) · [Limitations](docs/limitation.md)
 
@@ -22,12 +22,12 @@ No external database server, no JVM, and no container stack. Crimson ships as on
 
 Download a prebuilt binary for your platform from [GitHub Releases](https://github.com/knevan/crimson/releases) (no compiler or external database required):
 
-| Platform | Portable Binary | Native Binary (`BLOOD_CPU=native`) |
+| Platform | Default `bsqlite` (Portable / Native) | Embedded TursoDB `MVCC` (Portable / Native) |
 |---|---|---|
-| Windows x86-64 | `crimson-windows-x86_64.exe` | `crimson-windows-x86_64-native.exe` |
-| Linux x86-64 (static musl) | `crimson-linux-x86_64-musl` | `crimson-linux-x86_64-musl-native` |
-| Linux x86-64 (glibc) | `crimson-linux-x86_64-gnu` | `crimson-linux-x86_64-gnu-native` |
-| Linux ARM64 | `crimson-linux-arm64` | `crimson-linux-arm64-native` |
+| Windows x86-64 | `crimson-windows-x86_64.exe` (`8.8M`) / `crimson-windows-x86_64-native.exe` (`8.9M`) | `crimson-turso-windows-x86_64.exe` (`17M`) / `crimson-turso-windows-x86_64-native.exe` (`17M`) |
+| Linux x86-64 (static musl) | `crimson-linux-x86_64-musl` (`8.7M`) / `crimson-linux-x86_64-musl-native` (`8.7M`) | `crimson-turso-linux-x86_64-musl` (`18M`) / `crimson-turso-linux-x86_64-musl-native` (`18M`) |
+| Linux x86-64 (glibc) | `crimson-linux-x86_64-gnu` (`8.7M`) / `crimson-linux-x86_64-gnu-native` (`8.8M`) | `crimson-turso-linux-x86_64-gnu` (`18M`) / `crimson-turso-linux-x86_64-gnu-native` (`18M`) |
+| Linux ARM64 | `crimson-linux-arm64` (`7.7M`) / `crimson-linux-arm64-native` (`7.7M`) | `crimson-turso-linux-arm64` (`16M`) / `crimson-turso-linux-arm64-native` (`16M`) |
 
 Checksums are published alongside each release in `SHA256SUMS.txt`. Use the **portable** binary unless you know your CPU matches the CI runner architecture (`*-native` binaries are built with `BLOOD_CPU=native` and are not guaranteed to run on older CPUs).
 
@@ -165,7 +165,7 @@ Crimson is early-stage (`0.2.0`) software built on a pre-alpha language toolchai
 - **No `macOS` builds:** Supported targets are Windows x86-64, Linux x86-64, and Linux ARM64.
 - **Periodic flush window:** Telemetry sits in a bounded in-memory channel (`cap = 1024`) for up to `250 ms` (or `64` batches) before committing to SQLite; a hard `SIGKILL` can lose that window, and extreme bursts can increment `flush_dropped`.
 - **TLS scope:** Server-side TLS termination is delegated to a reverse proxy, and the pure-Blood probe/webhook HTTP client supports TLS 1.3 only (`tls.openssl` remains optional and deferred).
-- **TursoDB & deferred integrations:** Using `crimson.turso` currently requires linking from source via `workspace.blood` (prebuilt `crimson` binaries ship with `bsqlite` only). `--sync-server` CDC transport, active `tcp`/`dns`/`tls` certificate-expiry probes, SMTP socket delivery, and Windows/macOS native host metric bindings are not yet wired.
+- **TursoDB & deferred integrations:** Prebuilt `crimson-turso-*` binaries are published alongside default `bsqlite` binaries (and `libturso_sqlite3` staticlibs are provided if building `crimson.turso` from source via `workspace.blood`). `--sync-server` CDC transport, local at-rest encryption forwarding, active `tcp`/`dns`/`tls` certificate-expiry probes, SMTP socket delivery, and Windows/macOS native host metric bindings remain deferred.
 
 Read the full breakdown in [docs/limitation.md](docs/limitation.md).
 

@@ -1,45 +1,42 @@
 # Limitations
 
-This document records Crimson's current real-world limitations, measured caveats, and incomplete surfaces as of `0.1.0` (`blood 0.0.26`, default pure-Blood `bsqlite`, optional embedded TursoDB `v0.9.0-pre.11` / `3.50.4`).
+This document records Crimson's current real-world limitations, measured caveats, and incomplete surfaces as of **`0.2.0`** (`blood 0.0.26`, default pure-Blood `bsqlite` WAL, optional embedded TursoDB `v0.9.0-pre.11` / SQLite compatibility `3.50.4`).
 
-## 1. Storage (`bsqlite` Default & Optional TursoDB)
+## 1. Storage (`bsqlite` Default & Embedded TursoDB)
 
 - **`bsqlite` single-value limit:** Pure-Blood `bsqlite` caps a single stored batch/value at `64 MiB` (`67,107,840` bytes). Default Crimson request limits (`4 MiB` on `serve`, `1 MiB` on `web`) stay well below this bound.
-- **Single-process file lock for optional TursoDB MVCC:** Verified live on Alpine Linux (`kiri`): while a TursoDB-backed `crimson serve` holds `crimson.db` / `crimson.db-log` open in MVCC mode, running a second OS process such as `crimson db-info --data-dir <same_dir>` fails with `rc=14` (`SQLITE_CANTOPEN`). Concurrent read/write MVCC works across multiple connections inside a **single process**, not across separate OS processes sharing one file.
-- **Storage formats are not interchangeable in-place:** Switching between default `bsqlite` (SQLite 3 WAL) and optional TursoDB (`.db-log` MVCC) requires separate `--data-dir` paths or an export/import step.
-- **No Turso Cloud / `libsql` / `sqld` / Hrana:** By design, optional TursoDB support in `turso/` targets pure TursoDB (`tursodatabase/turso`) only.
-- **Self-hosted CDC sync transport not yet wired:** `ConnectionConfig.local_with_sync_server` and `NativeOptions.with_sync_server` validate configuration, but `NativeDriver.sync_cdc` currently returns a placeholder `SyncResult { synced_frames: 0, remote_lag_ms: 0 }` and does not yet perform live HTTP/CDC `push`/`pull` against a remote `--sync-server`.
+- **`bsqlite` multi-row INSERT path:** Default `bsqlite` uses chunked 64-row `INSERT OR IGNORE` statements pending upstream `pub fn Database.prepare` and borrowed zero-copy blob binds. The optional `crimson-turso` backend already uses 5 cached `sqlite3_prepare_v2` statements.
+- **Single-process file lock for TursoDB MVCC:** Concurrent multi-connection read/write MVCC works inside a **single OS process**, while opening the same `.db-log` file from a second OS process (e.g. `crimson db-info` while `crimson serve` is running) fails with `rc=14` (`SQLITE_CANTOPEN`).
+- **Storage formats are not interchangeable in-place:** Switching between default `bsqlite` (SQLite 3 WAL) and `crimson-turso` (`.db-log` MVCC) requires separate `--data-dir` paths or an export/import step.
+- **No Turso Cloud / `libsql` / `sqld` / Hrana:** By design, `turso/` targets pure embedded TursoDB (`tursodatabase/turso`) only.
+- **Self-hosted CDC sync transport not yet wired:** `ConnectionConfig.local_with_sync_server` and `NativeOptions.with_sync_server` validate configuration, but `NativeDriver.sync_cdc` currently returns a placeholder `SyncResult { synced_frames: 0, remote_lag_ms: 0 }`.
 - **Local at-rest encryption not yet wired:** `NativeOptions.encryption_key` is validated and wrapped in `std.Redacted<str>`, but key forwarding into TursoDB's C API is not yet wired.
-- **Optional TursoDB staticlib build prerequisite:** Default Crimson builds require zero native DB libraries (`bsqlite` is pure Blood). Developers opting into `turso/` (`crimson.turso`) must supply `turso/vendor/lib/turso_sqlite3.lib` (Windows) or `turso/vendor/lib/libturso_sqlite3.a` (Linux); CI builds and caches minimal-size (`opt-level = "z"`, `lto = "fat"`) staticlibs automatically.
+- **Optional TursoDB staticlib build prerequisite:** Default `crimson` builds require zero native DB libraries. Prebuilt `crimson-turso-*` binaries and `opt-level=3` + `lto=fat` staticlibs are published in Releases; when building `crimson.turso` from source on a glibc host targeting `x86_64-unknown-linux-musl`, supply a musl unwind library (e.g. Rust's `self-contained/libunwind.a`, matching `.github/scripts/setup-musl-cc.sh`).
 
 ## 2. Durability & Flush Window
 
-- **Bounded crash-loss window:** `crimson serve` buffers ingested batches in a bounded `std.sync.Channel` (`cap = 1024`) and flushes them on a background periodic loop every `250 ms` or at `64` batches. Graceful `SIGINT`/`SIGTERM` drains all queued batches before closing TursoDB, and a forced kill after the `250 ms` window preserves committed batches (verified on Windows with `Stop-Process -Force`). However, data still in memory during an abrupt `SIGKILL` within that `250 ms` window is lost.
-- **Overflow drops under extreme burst:** If producers fill the `1024`-batch flush channel faster than TursoDB commits, `try_send` drops the excess batch non-blockingly and increments `flush_dropped` instead of blocking the HTTP reactor.
-- **Windows signal handling:** On Linux, `std.sys.Signals` catches `SIGINT`/`SIGTERM` for graceful drain. On Windows, `Stop-Process -Force` terminates immediately without giving the process a drain hook.
-- **No runtime reload for flush knobs yet:** `DEFAULT_FLUSH_INTERVAL_MS` (`250`) and `DEFAULT_FLUSH_BATCH_SIZE` (`64`) are configurable in `ServerOptions`, but not yet exposed as CLI flags on `crimson serve`.
+- **Bounded crash-loss window:** `crimson serve` buffers ingested batches in a bounded `std.sync.Channel` (`cap = 1024`) and flushes them on a background loop (default `--flush-interval-ms 250` or `--flush-batch-size 64`). Graceful `SIGINT`/`SIGTERM` drains queued batches before closing the database. Data still in memory during an abrupt `SIGKILL` within that window is lost.
+- **Overflow drops under extreme burst:** If producers fill the `1024`-batch flush channel faster than SQLite commits, `try_send` drops excess batches non-blockingly and increments `flush_dropped` instead of blocking the HTTP reactor.
+- **Windows signal handling:** On Linux, `std.sys.Signals` catches `SIGINT`/`SIGTERM` for graceful drain. On Windows, `Stop-Process -Force` terminates immediately without a drain hook.
 
 ## 3. Runtime & Feature Completeness
 
-- **Historical query endpoints & CLI verbs:** Core analytics modules (`traces`, `services`, `logs`, `errors`, `metrics`, `deploys`, `export`, `rules`, `probe`) are implemented and unit-tested, while the live HTTP handler currently wires `/v1/traces`, `/v1/logs`, `/v1/metrics`, `/api/v1/write`, `/loki/api/v1/push`, `/api/health`, `/api/status`, `/status`, `/api/patterns`, `/api/v1/query`, `/api/stream`, `/openapi.json`, and `db-info`. Full SQL-backed historical queries across every CLI subcommand (`logs`, `spans`, `metrics`, `services`, `errors`, `deploys`, `uptime`, `slo`, `export`, `query`) are not yet connected to live TursoDB queries.
-- **Windows host metrics:** Linux `/proc` and cgroups v2 host metrics collection is live and verified on Alpine Linux WSL2 (`kiri`, returning real `host_mem_available_bytes`). Windows host metrics collection is a no-op (`host_mem_available_bytes: 0`).
-- **OTLP/gRPC transport:** Wire decoding and framing exist in `src/pipeline/otlp_grpc.blood`, but the live server currently listens on HTTP/1.1 only.
-- **Single-listener HTTP runtime:** `crimson serve` binds IPv4 only (`parse_ipv4_host_u32`); IPv6 bind literals and built-in TLS termination are not yet wired into `run_http_server`.
-- **Single-day partition stamp in live ingest:** `CrimsonHandler` currently uses a fixed `today` placeholder rather than updating the UTC `DayKey` dynamically from the wall clock on every batch.
-- **MCP tool reads:** `crimson mcp` performs live JSON-RPC 2.0 `initialize` and frames tool results in `<untrusted_telemetry>`, returning live TursoDB batch/byte counters rather than executing full per-tool analytical queries yet.
-- **No `macOS` support:** Release workflows and native builds target Windows x86-64, Linux x86-64, and Linux ARM64 only.
+- **Active probe & notification scope:** HTTP/HTTPS uptime probes (with IPv4/IPv6 SSRF guard and per-phase timeouts), cron heartbeat endpoints, Prometheus `/metrics` scraping, alert evaluation, quiet hours, and sanitized webhook outbox delivery (`--config`, `--webhook-url`) are live. Active `tcp`/`dns`/`tls` certificate-expiry socket probes and SMTP email delivery remain deferred.
+- **TLS scope:** Server-side TLS termination is delegated to a reverse proxy. The pure-Blood probe/webhook HTTP client supports **TLS 1.3 only** (`tls.openssl` remains optional and deferred); handshake mismatches against TLS 1.2-only targets emit an explicit TLS 1.3-only diagnostic.
+- **Windows host metrics:** Linux `/proc` and cgroups v2 host metrics collection is live; Windows host metrics collection is currently a no-op (`host_mem_available_bytes: 0`).
+- **TUI interactivity:** Pure-Blood `crimson tui` supports `--view overview|logs|spans|services|uptime|errors`, `--once`, and `--refresh-ms` across Windows/Linux/ARM64/musl with zero extra `ffi`. Keyboard-driven raw-mode actions (`r`/`i`/`u`, filter menu `f`, `Enter` detail+context), latency charts, and `passed_on` cross-service error grouping remain planned (see `plan.md` Section 8).
+- **MCP transport:** `crimson mcp` exposes 13 live read-only analytical tools over stdio JSON-RPC 2.0 with `<untrusted_telemetry>` framing; Streamable HTTP MCP transport is not yet wired.
+- **No `macOS` builds:** Supported release targets are Windows x86-64, Linux x86-64 (glibc & static musl), and Linux ARM64.
 
 ## 4. Toolchain, Security & Verification Caveats
 
-- **Pre-alpha language & unaudited crypto:** Blood `0.0.26` explicitly notes that the language is pre-1.0 without backwards-compatibility guarantees, and that `std.crypto`, `std.hash`, and TLS packages are unaudited and not recommended for production security-critical deployments.
-- **TursoDB pre-release engine:** The embedded C binding comes from `tursodatabase/turso` (`turso_sqlite3 v0.9.0-pre.11`, reporting SQLite compatibility version `3.50.4`). MVCC semantics and file formats may evolve upstream.
-- **Simulation scope:** Deterministic simulation runs against `MemoryStore` + `FaultPlan`, not against the real C TursoDB storage engine under OS power-loss injection (`dm-flakey`). Live crash testing currently covers 15 `SIGKILL` cycles on Alpine Linux WSL2 (`kiri`) and forced kill on Windows, not `strace` `fsync`-order auditing or full-disk (`ENOSPC`) fault injection. See [simulation.md](simulation.md).
-- **Long-horizon soak & RSS growth:** In a 15 s soak (`20,767` ingests + `1,038` reads) on Alpine Linux WSL2, FDs stayed flat (`10 -> max 11 -> 10`), while RSS grew from `15.34 MiB` to `32.78 MiB`. Multi-hour soak runs are not yet performed.
-- **External collector & TLS wire testing:** Live testing against external OpenTelemetry Collector, Prometheus `remote_write`, Grafana Alloy `loki.write`, and `openssl s_server` certificate/TLS matrices is not yet automated.
-- **Static Linux binary size & debug symbols:** Windows `turso_sqlite3.lib` builds with debuginfo enabled (`~271 MB` on disk before link), though dead-stripping produces a `15.65 MiB` `crimson.exe`. Linux `libturso_sqlite3.a` is built with `CARGO_PROFILE_RELEASE_DEBUG=0` (`~105 MB` before link, `17.37 MiB` static ELF after link).
-- **Test cache active for default pure-Blood builds:** Default `crimson` no longer links a native staticlib, so `blood test` verdict caching is enabled (`cached=56/81` on incremental runs). The optional `turso/` FFI driver disables caching when linked natively.
+- **Pre-alpha language & unaudited crypto:** Blood `0.0.26` is pre-1.0 without backwards-compatibility guarantees, and marks `std.crypto`, `std.hash`, and TLS packages as unaudited.
+- **TursoDB pre-release engine:** The embedded C binding comes from `tursodatabase/turso` `v0.9.0-pre.11` (SQLite compatibility `3.50.4`). MVCC semantics and file formats may evolve upstream.
+- **Benchmark parity & simulation scope:** Deterministic simulation runs against `MemoryStore` + `FaultPlan`, not real OS power-loss injection (`dm-flakey`). Live hard-kill crash recovery (`scripts/crash_recovery_test.py`) and 64-client flood (`scripts/stress_flood.py`) pass, but multi-hour soak runs and apples-to-apples single-machine cross-engine read-latency/full-server-RSS benchmarks against Devour `v0.1.3` remain planned (`plan.md` Section 8.A).
+- **Binary sizes (`--release --opt 3 --lto full`, Run `52668736415`):** Default `bsqlite` binaries are `7.7M` (Linux ARM64), `8.7M` (Linux x86-64 glibc & static musl), and `8.8–8.9M` (Windows x86-64). Embedded `crimson-turso` binaries are `16M` (Linux ARM64), `17M` (Windows x86-64), and `18M` (Linux x86-64 glibc & static musl). Function names are retained in crash messages for debuggability.
+- **Test verdict caching:** Default `crimson` pure-Blood tests support verdict caching; `turso/src` native FFI tests disable caching when linked against `libturso_sqlite3.a`. All `92` workspace tests run in `.github/workflows/ci.yml` (`Check & Test` with cached `linux-gnu` `libturso_sqlite3.a`).
 
 ## 5. Known Minor Gaps
 
-- `db-info` prints `crimson.db` path joining directory separators as returned by `std.path.join` (which can mix `\` and `/` on Windows, though JSON escaping itself is valid via `std.json.push_str_with`).
-- The repository has `blood lint` advisory findings (such as `unwired_export`, `large_copy_struct` on `HostMetricsSnapshot`, and a few style hints). None block compilation or tests.
+- `db-info` prints `crimson.db` path joining separators as returned by `std.path.join` (which can mix `\` and `/` on Windows, though JSON escaping is valid).
+- `blood lint` remains non-blocking in CI with minor advisory findings (`unwired_export`, `large_copy_struct`, and style hints).
